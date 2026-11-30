@@ -2,6 +2,13 @@
 
 All notable changes to Marklet are documented in this file.
 
+## [0.2.2] - 2026-11-30
+
+### Added
+- **Full `<iframe>` prototype support (same-origin, `srcdoc`, nested, and cross-origin)**: Hover, pick (`↑`/`↓`), pin, scroll-track, and capture cropped visual screenshots for elements inside embedded prototype iframes (e.g. Launchpad / Blueprint, VibeCode Templates, Storybook).
+- **Persistent Embedded iframes toggle in popup**: Added a clean, always-visible **Embedded iframes** switch in the extension popup (highlighting when a cross-origin iframe is detected, allowing one-click enable/disable via `optional_host_permissions`, and activating immediately without needing a page refresh).
+- **Frame path in AI Design Briefs**: Exported Markdown briefs now include the containing `Frame` selector when a comment targets an element inside an `<iframe>`.
+
 ## [0.2.0] - 2026-11-22
 
 ### Added

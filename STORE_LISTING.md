@@ -1,6 +1,6 @@
 # Store Listing & Review Submission Kit
 
-Use this sheet when updating `release/marklet-v0.2.0.zip` on **Chrome Web Store** and **Microsoft Edge Add-ons**.
+Use this sheet when updating `release/marklet-v0.2.2.zip` on **Chrome Web Store** and **Microsoft Edge Add-ons**.
 
 ---
 
@@ -57,7 +57,9 @@ Private by default
 - **`storage`**:
   > Used to store the user's comments, replies, optional display profile, and cropped element screenshots locally on their device via `chrome.storage.local`.
 - **`identity`** & OAuth host permissions (`login.microsoftonline.com`, `graph.microsoft.com`, `accounts.google.com`, `www.googleapis.com`):
-  > Used strictly on explicit user action when clicking "Microsoft" or "Google" in the extension popup to authenticate via standard OAuth 2.0 (`chrome.identity.launchWebAuthFlow`) and fetch only the user's display name, email, and profile photo into local browser storage. Never invoked in the background and never requests file or browsing permissions.
+  > Required `host_permissions` (`login.microsoftonline.com`, `graph.microsoft.com`, `accounts.google.com`, `www.googleapis.com`) are used solely for optional OAuth 2.0 sign-in when the user clicks Microsoft or Google in the popup to fetch their display name, email, and avatar into local storage.
+- **`optional_host_permissions`** (`http://*/*`, `https://*/*`):
+  > Optional `host_permissions` (`http://*/*`, `https://*/*`) are not requested at install time; they are requested only if the user explicitly turns on the "Embedded iframes" toggle in the popup so Marklet can inject its element-picker bridge into cross-origin prototype iframes during an active review session, and can be revoked anytime via the same toggle. Neither is ever used in the background.
 
 ---
 

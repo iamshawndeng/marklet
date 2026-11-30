@@ -92,6 +92,11 @@ export interface ElementAnchor {
   attributes?: Record<string, string>;
   /** Set when the pinned element was inside a modal, drawer, or <details> panel. */
   overlayContext?: AnchorOverlayContext;
+  /**
+   * If the pinned element lives inside one or more nested <iframe>s, the CSS
+   * selectors of each containing <iframe> from top document down to the element's document.
+   */
+  framePath?: string[];
   boundingBox: AnchorBoundingBox;
 }
 

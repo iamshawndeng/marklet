@@ -5,5 +5,6 @@
  */
 export { OverlayApp, type OverlayAppProps, type OverlayController } from './OverlayApp';
 export * from './anchor';
+export { startSubframeAgent, topFrameBridge } from './frameBridge';
 export { buildAiIterationMarkdown, buildAiIterationZip, type ExportPromptOptions } from './exportPrompt';
 export { default as overlayCss } from './overlay.css?inline';

@@ -21,10 +21,17 @@ const activeReviewTabs = new Set<number>();
 const pendingResumeAction = new Map<number, ActivateAction>();
 
 async function injectContentScript(tabId: number): Promise<void> {
-  await chrome.scripting.executeScript({
-    target: { tabId },
-    files: ['content.js'],
-  });
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      files: ['content.js'],
+    });
+  } catch {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ['content.js'],
+    });
+  }
 }
 
 async function setBadgeCount(tabId: number, count: number): Promise<void> {
@@ -164,4 +171,29 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   activeReviewTabs.delete(tabId);
   pendingResumeAction.delete(tabId);
+});
+
+/**
+ * When the user grants optional host permissions (e.g. Embedded iframes), the extension
+ * popup often closes as the browser's permission dialog takes focus. Listening here in
+ * the service worker ensures newly permitted cross-origin iframes are injected and
+ * bridged immediately with zero page refresh or re-entering review.
+ */
+chrome.permissions?.onAdded?.addListener(async (perms) => {
+  if (!perms.origins?.length) return;
+  const targets = new Set<number>(activeReviewTabs);
+  try {
+    const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    if (activeTab?.id !== undefined) targets.add(activeTab.id);
+  } catch {
+    /* ignore */
+  }
+  for (const tabId of targets) {
+    try {
+      await injectContentScript(tabId);
+      await chrome.tabs.sendMessage(tabId, { type: 'MARKLET_FRAMES_READY' }).catch(() => {});
+    } catch {
+      /* tab may not be scriptable */
+    }
+  }
 });

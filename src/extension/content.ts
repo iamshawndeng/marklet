@@ -8,7 +8,14 @@
  *   4. Mount OverlayApp, sync pageKey with SPA navigation, and listen to Popup activation messages.
  */
 import { h, render } from 'preact';
-import { OverlayApp, overlayCss, type OverlayController } from '../core';
+import {
+  OverlayApp,
+  getAccessibleFrameDocument,
+  overlayCss,
+  startSubframeAgent,
+  topFrameBridge,
+  type OverlayController,
+} from '../core';
 import { createLocalStorageAdapter, resolvePageKey, type PageKeyStrategy } from '../adapters/localStorageAdapter';
 import { createLocalAuthAdapter } from '../adapters/authAdapter';
 import { createChromeAuthAdapter, createChromeStorageAdapter } from './chromeStorageAdapter';
@@ -61,9 +68,24 @@ function isHtmlDocument(): boolean {
   return document.documentElement?.namespaceURI === 'http://www.w3.org/1999/xhtml';
 }
 
+function isSameOriginWithTop(): boolean {
+  try {
+    return Boolean(window.top?.document?.documentElement);
+  } catch {
+    return false;
+  }
+}
+
 function bootstrap(): void {
-  if (window.top !== window) return; // top frame only
   if (!isHtmlDocument()) return; // skip raw XML / SVG / JSON viewers
+  if (window.top !== window) {
+    // Same-origin / srcdoc iframes are accessed directly by the top frame.
+    // Cross-origin iframes run a lightweight postMessage agent so picking & pins still work.
+    if (!isSameOriginWithTop()) {
+      startSubframeAgent();
+    }
+    return;
+  }
   if (document.getElementById(HOST_ID)) return; // already injected
 
   // 1. Host + ShadowRoot ------------------------------------------------
@@ -254,7 +276,14 @@ function bootstrap(): void {
     chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       if (!msg || typeof msg !== 'object') return false;
       if (msg.type === 'MARKLET_GET_STATE') {
-        sendResponse({ injected: true, enabled: controller?.getEnabled() ?? false });
+        const hasCrossOriginIframe = Array.from(document.querySelectorAll('iframe')).some(
+          (f) => !getAccessibleFrameDocument(f) && !topFrameBridge.hasRegisteredFrame(f),
+        );
+        sendResponse({
+          injected: true,
+          enabled: controller?.getEnabled() ?? false,
+          hasCrossOriginIframe,
+        });
         return false;
       }
       if (msg.type === 'MARKLET_SET_ENABLED') {
@@ -271,6 +300,13 @@ function bootstrap(): void {
       if (msg.type === 'MARKLET_OPEN_SIDEBAR') {
         writeSidebarOpen(true);
         runController((ctrl) => ctrl.openSidebar());
+        sendResponse({ ok: true });
+        return false;
+      }
+      if (msg.type === 'MARKLET_FRAMES_READY') {
+        topFrameBridge.start();
+        topFrameBridge.pingAllFrames();
+        runController((ctrl) => ctrl.syncFrames());
         sendResponse({ ok: true });
         return false;
       }

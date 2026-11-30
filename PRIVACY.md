@@ -1,6 +1,6 @@
 # Privacy Policy — Marklet
 
-**Last updated:** November 22, 2026
+**Last updated:** November 30, 2026
 
 Marklet ("the Extension") is built with a strict privacy-first, least-privilege architecture.
 
@@ -20,6 +20,7 @@ Marklet requests only the minimum permissions required to function:
 - **`scripting`**: Injects the isolated Shadow DOM commenting overlay into the active tab after you start a review.
 - **`storage`**: Saves your comments, element anchors, snapshots, and optional profile locally in your browser.
 - **`identity`** (and Microsoft/Google OAuth host permissions): Used *only* when you explicitly click **Sign in with Microsoft** or **Google** to fetch your display name, email, and avatar for comments.
+- **`optional_host_permissions` (`http://*/*`, `https://*/*`)**: Not requested at install time. Requested *only* if you explicitly turn on the **Embedded iframes** toggle in the extension popup so Marklet can inject its element-picker bridge into cross-origin prototype iframes during an active review session, and can be revoked anytime via the same toggle. Never used in the background.
 
 ## 4. Contact
 If you have any questions about this privacy policy or security practices, please contact **marklet@shawndeng.com** or open an issue at [github.com/iamshawndeng/marklet/issues](https://github.com/iamshawndeng/marklet/issues).

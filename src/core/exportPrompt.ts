@@ -29,6 +29,9 @@ function formatThread(t: CommentThread, screenshotPath?: string): string {
   lines.push(`### #${t.pinNumber} · ${ctxPrefix}\`<${anchor.tagName}>\`${snippetPart}`);
   lines.push('');
   lines.push(`- **Status**: ${t.status === 'open' ? 'Open' : 'Resolved'}`);
+  if (anchor.framePath && anchor.framePath.length > 0) {
+    lines.push(`- **Frame**: \`${anchor.framePath.join(' → ')}\``);
+  }
   lines.push(`- **Selector** (\`${anchor.strategy}\`): \`${anchor.selector}\``);
   if (anchor.pathSelector && anchor.pathSelector !== anchor.selector) {
     lines.push(`- **DOM Path**: \`${anchor.pathSelector}\``);

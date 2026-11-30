@@ -15,7 +15,20 @@ import type {
   StorageAdapter,
   UserProfile,
 } from '../adapters/types';
-import { ElementPicker, describeElement, detectOverlayContext, generateAnchor, resolveAnchor, type ResolvedAnchor } from './anchor';
+import {
+  ElementPicker,
+  describeElement,
+  detectOverlayContext,
+  generateAnchor,
+  getAccessibleFrameDocument,
+  getAllAccessibleDocuments,
+  getFrameChain,
+  getTopViewportRect,
+  resolveAnchor,
+  resolveFrameDocument,
+  type ResolvedAnchor,
+} from './anchor';
+import { mapRectFromFrame, topFrameBridge, type RemoteResolvedPin } from './frameBridge';
 import { buildAiIterationMarkdown, buildAiIterationZip } from './exportPrompt';
 import {
   copyShareLinkToClipboard,
@@ -31,6 +44,7 @@ export interface OverlayController {
   getEnabled(): boolean;
   startPicking(): void;
   openSidebar(): void;
+  syncFrames(): void;
 }
 
 export interface OverlayAppProps {
@@ -56,8 +70,9 @@ export interface OverlayAppProps {
 }
 
 interface Draft {
-  element: Element;
+  element: Element | null;
   anchor: ElementAnchor;
+  remoteRect?: DOMRect;
 }
 
 type HiddenReason = 'scrolled' | 'occluded' | 'hidden-overlay' | 'hidden';
@@ -113,6 +128,8 @@ export function OverlayApp(props: OverlayAppProps) {
   const layerRef = useRef<HTMLDivElement>(null);
   const enabledRef = useRef(enabled);
   enabledRef.current = enabled;
+  const pickingRef = useRef(picking);
+  pickingRef.current = picking;
   const sidebarOpenRef = useRef(sidebarOpen);
   sidebarOpenRef.current = sidebarOpen;
   /** Explicit user sidebar preference for this session (`undefined` = auto-open if page has comments). */
@@ -158,7 +175,7 @@ export function OverlayApp(props: OverlayAppProps) {
       if (!sidebarOpenRef.current && !sidebarYieldedRef.current) return;
       const sidebarLeft = window.innerWidth - SIDEBAR_OFFSET;
       const narrow = sidebarLeft < CARD_W + 48;
-      const rightEdge = el && isRendered(el) ? el.getBoundingClientRect().right : fallbackRight;
+      const rightEdge = el && isRendered(el) ? getTopViewportRect(el).right : fallbackRight;
       const covered = narrow || (rightEdge !== undefined && rightEdge > sidebarLeft);
       if (covered) {
         if (sidebarOpenRef.current) {
@@ -211,6 +228,8 @@ export function OverlayApp(props: OverlayAppProps) {
         setActiveId(null);
         setUserMenuOpen(false);
         setPicking(true);
+        topFrameBridge.start();
+        topFrameBridge.setPicking(true);
       },
       openSidebar: () => {
         setEnabled(true);
@@ -218,6 +237,14 @@ export function OverlayApp(props: OverlayAppProps) {
         setDraft(null);
         setActiveId(null);
         setSidebarOpen(true, { yielded: false });
+      },
+      syncFrames: () => {
+        if (!enabledRef.current) return;
+        topFrameBridge.start();
+        topFrameBridge.pingAllFrames();
+        if (pickingRef.current) {
+          topFrameBridge.setPicking(true);
+        }
       },
     });
   }, [props.onControllerReady, setEnabled, setSidebarOpen]);
@@ -362,25 +389,62 @@ export function OverlayApp(props: OverlayAppProps) {
         setResolveVersion((v) => v + 1);
       }, 400);
     };
-    const mo = new MutationObserver(() => {
-      bump();
-      scheduleResolve();
-    });
-    mo.observe(document.documentElement, { childList: true, subtree: true, attributes: true, characterData: true });
-    window.addEventListener('scroll', bump, true);
-    window.addEventListener('scrollend', bump, true);
-    window.addEventListener('resize', bump);
-    document.addEventListener('transitionend', bump, true);
-    document.addEventListener('animationend', bump, true);
+
+    const attachedDocs = new Set<Document>();
+    const observers: MutationObserver[] = [];
+
+    const onFrameLoad = (e: Event) => {
+      const target = e.target as Element | null;
+      if (target && target.tagName === 'IFRAME') {
+        const childDoc = getAccessibleFrameDocument(target);
+        if (childDoc) {
+          for (const d of getAllAccessibleDocuments(childDoc)) attachDoc(d);
+          bump();
+          scheduleResolve();
+        }
+      }
+    };
+
+    const attachDoc = (doc: Document) => {
+      if (attachedDocs.has(doc) || !doc.documentElement) return;
+      const win = doc.defaultView;
+      if (!win) return;
+      attachedDocs.add(doc);
+      const mo = new MutationObserver(() => {
+        bump();
+        scheduleResolve();
+      });
+      mo.observe(doc.documentElement, { childList: true, subtree: true, attributes: true, characterData: true });
+      observers.push(mo);
+      win.addEventListener('scroll', bump, true);
+      win.addEventListener('scrollend', bump, true);
+      win.addEventListener('resize', bump);
+      doc.addEventListener('transitionend', bump, true);
+      doc.addEventListener('animationend', bump, true);
+      doc.addEventListener('load', onFrameLoad, true);
+    };
+
+    for (const doc of getAllAccessibleDocuments(document)) {
+      attachDoc(doc);
+    }
+
     return () => {
-      mo.disconnect();
+      for (const mo of observers) mo.disconnect();
       cancelAnimationFrame(raf);
       clearTimeout(resolveTimer);
-      window.removeEventListener('scroll', bump, true);
-      window.removeEventListener('scrollend', bump, true);
-      window.removeEventListener('resize', bump);
-      document.removeEventListener('transitionend', bump, true);
-      document.removeEventListener('animationend', bump, true);
+      for (const doc of attachedDocs) {
+        try {
+          const win = doc.defaultView;
+          win?.removeEventListener('scroll', bump, true);
+          win?.removeEventListener('scrollend', bump, true);
+          win?.removeEventListener('resize', bump);
+          doc.removeEventListener('transitionend', bump, true);
+          doc.removeEventListener('animationend', bump, true);
+          doc.removeEventListener('load', onFrameLoad, true);
+        } catch {
+          /* ignore detached frame */
+        }
+      }
     };
   }, [enabled]);
 
@@ -400,20 +464,111 @@ export function OverlayApp(props: OverlayAppProps) {
       const a = generateAnchor(clickable);
       lastTriggerRef.current = { selector: a.selector, label };
     };
-    window.addEventListener('click', onPageClick, true);
-    return () => window.removeEventListener('click', onPageClick, true);
-  }, [hostElement]);
+    const wins = getAllAccessibleDocuments(document)
+      .map((d) => d.defaultView)
+      .filter((w): w is NonNullable<typeof w> => Boolean(w));
+    for (const w of wins) w.addEventListener('click', onPageClick, true);
+    return () => {
+      for (const w of wins) {
+        try {
+          w.removeEventListener('click', onPageClick, true);
+        } catch {
+          /* ignore */
+        }
+      }
+    };
+  }, [hostElement, resolveVersion]);
 
   /* ---------------- picker ---------------- */
 
+  const pickerRef = useRef<ElementPicker | null>(null);
   const pickerActive = enabled && picking && !draft;
 
   useEffect(() => {
-    if (!pickerActive || !layerRef.current) return;
+    if (!enabled) return;
+    topFrameBridge.start();
+    topFrameBridge.setCallbacks({
+      onHover: (payload) => {
+        if (!payload) {
+          pickerRef.current?.showExternalHighlight(null);
+          return;
+        }
+        const topRect = mapRectFromFrame(payload.rect, payload.iframe);
+        pickerRef.current?.showExternalHighlight(topRect, payload.label, payload.hint);
+      },
+      onPick: (payload) => {
+        pickerRef.current?.stop();
+        topFrameBridge.setPicking(false);
+        setActiveId(null);
+        setDraft({ element: null, anchor: payload.anchor, remoteRect: payload.rect });
+      },
+      onCancelPick: () => {
+        pickerRef.current?.stop();
+        topFrameBridge.setPicking(false);
+        setPicking(false);
+      },
+      onRemotePinsUpdate: () => {
+        setTick((t) => t + 1);
+      },
+      onSubframeMouseDown: () => {
+        setActiveId(null);
+        setUserMenuOpen(false);
+        restoreYieldedSidebar();
+      },
+      onSubframeKey: (ke) => {
+        if (ke.altKey && ke.shiftKey && ke.code === 'KeyC') {
+          setEnabled(!enabledRef.current);
+          return;
+        }
+        if (ke.code === 'KeyC' && !ke.metaKey && !ke.ctrlKey && !ke.altKey && !ke.shiftKey) {
+          setDraft(null);
+          setSidebarOpen(false);
+          setUserMenuOpen(false);
+          setActiveId(null);
+          setPicking((p) => !p);
+        } else if (ke.code === 'KeyS' && !ke.metaKey && !ke.ctrlKey && !ke.altKey && !ke.shiftKey) {
+          const next = !sidebarOpenRef.current;
+          setSidebarOpen(next, { yielded: false });
+          if (next) {
+            setPicking(false);
+            setDraft(null);
+            setUserMenuOpen(false);
+          }
+        } else if (ke.key === 'Escape') {
+          setDraft(null);
+          setPicking(false);
+          setActiveId(null);
+          setUserMenuOpen(false);
+          restoreYieldedSidebar();
+        }
+      },
+    });
+    return () => {
+      topFrameBridge.setPicking(false);
+      topFrameBridge.stop();
+    };
+  }, [enabled, setEnabled, setSidebarOpen, restoreYieldedSidebar]);
+
+  useEffect(() => {
+    if (!enabled) return;
+    const frameItems = threads
+      .filter((t) => t.anchor.framePath && t.anchor.framePath.length > 0)
+      .map((t) => ({ id: t.id, anchor: t.anchor }));
+    topFrameBridge.syncAnchors(frameItems);
+  }, [enabled, threads, resolveVersion]);
+
+  useEffect(() => {
+    if (!pickerActive || !layerRef.current) {
+      topFrameBridge.setPicking(false);
+      return;
+    }
     const picker = new ElementPicker({
       layer: layerRef.current,
       ignoreHost: hostElement,
-      onPick: ({ element, anchor }) => {
+      isBridgedFrame: (iframe) => topFrameBridge.hasRegisteredFrame(iframe),
+      onExternalKey: (key) => topFrameBridge.sendPickKey(key),
+      onPick: ({ element, anchor, remoteRect }) => {
+        topFrameBridge.setPicking(false);
         // Attach the last clicked page trigger if this element lives inside a dialog/drawer
         if (anchor.overlayContext && anchor.overlayContext.kind !== 'collapsible' && lastTriggerRef.current) {
           anchor = {
@@ -426,12 +581,21 @@ export function OverlayApp(props: OverlayAppProps) {
           };
         }
         setActiveId(null);
-        setDraft({ element, anchor });
+        setDraft({ element, anchor, remoteRect });
       },
-      onCancel: () => setPicking(false),
+      onCancel: () => {
+        topFrameBridge.setPicking(false);
+        setPicking(false);
+      },
     });
+    pickerRef.current = picker;
     picker.start();
-    return () => picker.stop();
+    topFrameBridge.setPicking(true);
+    return () => {
+      pickerRef.current = null;
+      topFrameBridge.setPicking(false);
+      picker.stop();
+    };
   }, [pickerActive, hostElement]);
 
   /* ---------------- keyboard & click-outside ---------------- */
@@ -474,9 +638,20 @@ export function OverlayApp(props: OverlayAppProps) {
         }
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [enabled, setEnabled, draft, picking, setSidebarOpen, restoreYieldedSidebar]);
+    const wins = getAllAccessibleDocuments(document)
+      .map((d) => d.defaultView)
+      .filter((w): w is NonNullable<typeof w> => Boolean(w));
+    for (const w of wins) w.addEventListener('keydown', onKey);
+    return () => {
+      for (const w of wins) {
+        try {
+          w.removeEventListener('keydown', onKey);
+        } catch {
+          /* ignore */
+        }
+      }
+    };
+  }, [enabled, setEnabled, draft, picking, setSidebarOpen, restoreYieldedSidebar, resolveVersion]);
 
   useEffect(() => {
     if (!activeId && !userMenuOpen) return;
@@ -486,9 +661,20 @@ export function OverlayApp(props: OverlayAppProps) {
       setUserMenuOpen(false);
       restoreYieldedSidebar();
     };
-    window.addEventListener('mousedown', onDown, true);
-    return () => window.removeEventListener('mousedown', onDown, true);
-  }, [activeId, userMenuOpen, hostElement, restoreYieldedSidebar]);
+    const wins = getAllAccessibleDocuments(document)
+      .map((d) => d.defaultView)
+      .filter((w): w is NonNullable<typeof w> => Boolean(w));
+    for (const w of wins) w.addEventListener('mousedown', onDown, true);
+    return () => {
+      for (const w of wins) {
+        try {
+          w.removeEventListener('mousedown', onDown, true);
+        } catch {
+          /* ignore */
+        }
+      }
+    };
+  }, [activeId, userMenuOpen, hostElement, restoreYieldedSidebar, resolveVersion]);
 
   /* ---------------- actions ---------------- */
 
@@ -506,10 +692,13 @@ export function OverlayApp(props: OverlayAppProps) {
     run(async () => {
       if (!draft || !user) return;
       let snapshotDataUrl: string | undefined;
-      if (props.captureSnapshot && draft.element.isConnected) {
+      if (props.captureSnapshot) {
         try {
-          const rect = draft.element.getBoundingClientRect();
-          if (rect.width > 0 && rect.height > 0) {
+          const rect =
+            draft.element && draft.element.isConnected
+              ? getTopViewportRect(draft.element)
+              : draft.remoteRect ?? null;
+          if (rect && rect.width > 0 && rect.height > 0) {
             snapshotDataUrl = await props.captureSnapshot(rect);
           }
         } catch {
@@ -561,7 +750,11 @@ export function OverlayApp(props: OverlayAppProps) {
     const triggerSel = t.anchor.overlayContext?.triggerSelector;
     if (triggerSel) {
       try {
-        const trigger = document.querySelector(triggerSel) as HTMLElement | null;
+        const targetDoc =
+          el?.ownerDocument ??
+          (t.anchor.framePath?.length ? resolveFrameDocument(t.anchor.framePath) : null) ??
+          document;
+        const trigger = targetDoc.querySelector(triggerSel) as HTMLElement | null;
         if (trigger && isRendered(trigger)) {
           trigger.click();
           window.setTimeout(() => focusThread(t), 120);
@@ -583,7 +776,7 @@ export function OverlayApp(props: OverlayAppProps) {
     setActiveId(t.id);
     setDraft(null);
     if (el && isRendered(el)) {
-      const rect = el.getBoundingClientRect();
+      const rect = getTopViewportRect(el);
       // If an open modal/drawer is covering the target (and doesn't contain it), dismiss it first
       if (isOccluded(el, rect, hostElement) && tryDismissBlockingOverlay(el, rect, hostElement)) {
         window.setTimeout(() => {
@@ -596,8 +789,10 @@ export function OverlayApp(props: OverlayAppProps) {
         el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
       }
     } else if (!el) {
-      const bb = t.anchor.boundingBox;
-      window.scrollTo({ top: Math.max(0, bb.pageY - window.innerHeight / 3), behavior: 'smooth' });
+      if (!topFrameBridge.focusAnchor(t.id)) {
+        const bb = t.anchor.boundingBox;
+        window.scrollTo({ top: Math.max(0, bb.pageY - window.innerHeight / 3), behavior: 'smooth' });
+      }
     }
     clearTimeout(flashTimer.current);
     setFlash({ id: t.id, seq: Date.now() });
@@ -734,11 +929,12 @@ export function OverlayApp(props: OverlayAppProps) {
   const openCount = threads.filter((t) => t.status === 'open').length;
   const rightLimit = window.innerWidth - (sidebarOpen ? SIDEBAR_OFFSET : 0);
 
+  const remotePins = enabled ? topFrameBridge.getResolvedPins() : new Map<string, RemoteResolvedPin>();
   const geos = new Map<string, PinGeo>();
   if (enabled) {
     const stack = new Map<Element, number>();
     for (const t of threads) {
-      const g = pinGeometry(t, resolved.get(t.id), rightLimit, hostElement);
+      const g = pinGeometry(t, resolved.get(t.id), rightLimit, hostElement, remotePins.get(t.id));
       const el = resolved.get(t.id)?.element;
       if (el && !g.orphan && !g.hidden) {
         const n = stack.get(el) ?? 0;
@@ -760,7 +956,10 @@ export function OverlayApp(props: OverlayAppProps) {
   const highlightRect = highlightGeo && !highlightGeo.hidden ? highlightGeo.rect : null;
   const flashGeo = flash ? geos.get(flash.id) : undefined;
   const flashRect = flashGeo && !flashGeo.hidden ? flashGeo.rect : null;
-  const rawDraftRect = draft && draft.element.isConnected ? draft.element.getBoundingClientRect() : null;
+  const rawDraftRect =
+    draft && draft.element && draft.element.isConnected
+      ? getTopViewportRect(draft.element)
+      : draft?.remoteRect ?? null;
   const draftRect = rawDraftRect && isRectInView(rawDraftRect, rightLimit) ? rawDraftRect : null;
 
   const stopKeys = (e: Event) => e.stopPropagation();
@@ -866,7 +1065,7 @@ export function OverlayApp(props: OverlayAppProps) {
           return (
             <Composer
               anchor={draft.anchor}
-              label={draft.element.isConnected ? describeElement(draft.element) : draft.anchor.selector}
+              label={draft.element && draft.element.isConnected ? describeElement(draft.element) : draft.anchor.selector}
               user={user}
               outOfView={outOfView}
               style={
@@ -880,7 +1079,7 @@ export function OverlayApp(props: OverlayAppProps) {
                     )
               }
               onLocate={() => {
-                if (draft.element.isConnected && isRendered(draft.element)) {
+                if (draft.element && draft.element.isConnected && isRendered(draft.element)) {
                   draft.element.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
                   window.setTimeout(() => setTick((n) => n + 1), 350);
                   window.setTimeout(() => setTick((n) => n + 1), 700);
@@ -987,7 +1186,9 @@ export function OverlayApp(props: OverlayAppProps) {
               </span>
               {!draft && (
                 <span class="pp-pick-hint">
-                  <span class="pp-kbd">↑</span> Parent
+                  <span class="pp-kbd">↑</span>
+                  <span class="pp-kbd">↓</span>
+                  <span>Layer</span>
                 </span>
               )}
               <div class="pp-divider" />
@@ -1911,7 +2112,12 @@ function isEditable(target: EventTarget | undefined): boolean {
 
 function isRendered(el: Element): boolean {
   const r = el.getBoundingClientRect();
-  return r.width > 0 || r.height > 0;
+  if (r.width === 0 && r.height === 0) return false;
+  for (const frame of getFrameChain(el)) {
+    const fr = frame.getBoundingClientRect();
+    if (fr.width === 0 && fr.height === 0) return false;
+  }
+  return true;
 }
 
 function isRectInView(rect: DOMRect, rightLimit: number): boolean {
@@ -1919,21 +2125,36 @@ function isRectInView(rect: DOMRect, rightLimit: number): boolean {
   return rect.bottom > 0 && rect.top < window.innerHeight && rect.right > 0 && rect.left < rightLimit;
 }
 
-/** Check whether `el` is clipped out of sight by any scrollable/overflow-hidden ancestor. */
-function isClippedByAncestor(el: Element, rect: DOMRect): boolean {
+/** Check whether `el` is clipped out of sight by any scrollable/overflow-hidden ancestor or containing iframe. */
+function isClippedByAncestor(el: Element, topRect: DOMRect): boolean {
+  const ownerDoc = el.ownerDocument ?? document;
+  const ownerWin = ownerDoc.defaultView ?? window;
+  const localRect = el.getBoundingClientRect();
   let parent = el.parentElement;
-  while (parent && parent !== document.body && parent !== document.documentElement) {
-    const style = window.getComputedStyle(parent);
+  while (parent && parent !== ownerDoc.body && parent !== ownerDoc.documentElement) {
+    const style = ownerWin.getComputedStyle(parent);
     const ox = style.overflowX;
     const oy = style.overflowY;
     if (ox === 'hidden' || ox === 'scroll' || ox === 'auto' || ox === 'clip' ||
         oy === 'hidden' || oy === 'scroll' || oy === 'auto' || oy === 'clip') {
       const pr = parent.getBoundingClientRect();
-      if (rect.bottom <= pr.top || rect.top >= pr.bottom || rect.right <= pr.left || rect.left >= pr.right) {
+      if (localRect.bottom <= pr.top || localRect.top >= pr.bottom || localRect.right <= pr.left || localRect.left >= pr.right) {
         return true;
       }
     }
     parent = parent.parentElement;
+  }
+
+  // Also ensure the element isn't scrolled outside any containing <iframe> viewport
+  const chain = getFrameChain(el);
+  for (const frame of chain) {
+    const fr = getTopViewportRect(frame);
+    if (topRect.bottom <= fr.top || topRect.top >= fr.bottom || topRect.right <= fr.left || topRect.left >= fr.right) {
+      return true;
+    }
+    if (isClippedByAncestor(frame, fr)) {
+      return true;
+    }
   }
   return false;
 }
@@ -1942,35 +2163,43 @@ function isClippedByAncestor(el: Element, rect: DOMRect): boolean {
  * Attempt to non-destructively dismiss an open modal/drawer that is covering `targetEl`
  * during explicit comment navigation. Returns `true` if a dismiss action was triggered.
  */
-function tryDismissBlockingOverlay(targetEl: Element, rect: DOMRect, hostElement: Element): boolean {
-  if (typeof document.elementsFromPoint !== 'function') return false;
-  const cx = Math.max(0, Math.min(window.innerWidth - 1, (rect.left + rect.right) / 2));
-  const cy = Math.max(0, Math.min(window.innerHeight - 1, (rect.top + rect.bottom) / 2));
-  const stack = document.elementsFromPoint(cx, cy);
-  const top = stack.find((n) => n !== hostElement && !hostElement.contains(n));
-  if (!top || top === targetEl || targetEl.contains(top)) return false;
+function tryDismissBlockingOverlay(targetEl: Element, topRect: DOMRect, hostElement: Element): boolean {
+  const dismissInDoc = (doc: Document, win: Window, target: Element, rect: DOMRect): boolean => {
+    if (typeof doc.elementsFromPoint !== 'function') return false;
+    const cx = Math.max(0, Math.min(win.innerWidth - 1, (rect.left + rect.right) / 2));
+    const cy = Math.max(0, Math.min(win.innerHeight - 1, (rect.top + rect.bottom) / 2));
+    const stack = doc.elementsFromPoint(cx, cy);
+    const top = stack.find((n) => n !== hostElement && !hostElement.contains(n));
+    if (!top || top === target || target.contains(top)) return false;
 
-  const overlay = top.closest(
-    'dialog[open], [role="dialog"], [aria-modal="true"], .modal-backdrop, .drawer-backdrop, .modal, .drawer',
-  );
-  if (!overlay || overlay.contains(targetEl)) return false;
+    const overlay = top.closest(
+      'dialog[open], [role="dialog"], [aria-modal="true"], .modal-backdrop, .drawer-backdrop, .modal, .drawer',
+    );
+    if (!overlay || overlay.contains(target)) return false;
 
-  // 1. Native <dialog>
-  if (overlay.tagName === 'DIALOG') {
-    (overlay as HTMLDialogElement).close();
+    if (overlay.tagName === 'DIALOG') {
+      (overlay as HTMLDialogElement).close();
+      return true;
+    }
+    const closeBtn = overlay.querySelector<HTMLElement>(
+      'button[aria-label*="close" i], button[aria-label*="关闭"], [data-dismiss], [data-close], [data-close-modal], [data-close-drawer], .modal-close, .close',
+    );
+    if (closeBtn) {
+      closeBtn.click();
+      return true;
+    }
+    doc.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
     return true;
+  };
+
+  const ownerDoc = targetEl.ownerDocument ?? document;
+  const ownerWin = ownerDoc.defaultView ?? window;
+  if (ownerDoc !== document) {
+    const chain = getFrameChain(targetEl);
+    if (chain.length > 0 && dismissInDoc(document, window, chain[0], topRect)) return true;
+    return dismissInDoc(ownerDoc, ownerWin, targetEl, targetEl.getBoundingClientRect());
   }
-  // 2. Standard close button inside the overlay
-  const closeBtn = overlay.querySelector<HTMLElement>(
-    'button[aria-label*="close" i], button[aria-label*="关闭"], [data-dismiss], [data-close], [data-close-modal], [data-close-drawer], .modal-close, .close',
-  );
-  if (closeBtn) {
-    closeBtn.click();
-    return true;
-  }
-  // 3. Fallback: Escape key (supported by Radix, MUI, Headless UI, AntD, etc.)
-  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
-  return true;
+  return dismissInDoc(document, window, targetEl, topRect);
 }
 
 /**
@@ -1979,18 +2208,20 @@ function tryDismissBlockingOverlay(targetEl: Element, rect: DOMRect, hostElement
  * return `false` so elements scrolled behind them are treated as off-screen instead.
  */
 function isBlockingOverlayElement(node: Element, targetEl: Element): boolean {
+  const ownerDoc = node.ownerDocument ?? document;
+  const ownerWin = ownerDoc.defaultView ?? window;
   const semantic = node.closest(
     'dialog[open], [role="dialog"], [aria-modal="true"], .modal-backdrop, .drawer-backdrop, .modal, .drawer',
   );
   if (semantic && !semantic.contains(targetEl)) return true;
 
   let cur: Element | null = node;
-  for (let depth = 0; cur && cur !== document.body && cur !== document.documentElement && depth < 8; depth++) {
+  for (let depth = 0; cur && cur !== ownerDoc.body && cur !== ownerDoc.documentElement && depth < 8; depth++) {
     if (cur.contains(targetEl)) return false;
-    const pos = window.getComputedStyle(cur).position;
+    const pos = ownerWin.getComputedStyle(cur).position;
     if (pos === 'fixed') {
       const r = cur.getBoundingClientRect();
-      if (r.width >= window.innerWidth * 0.6 && r.height >= window.innerHeight * 0.6) {
+      if (r.width >= ownerWin.innerWidth * 0.6 && r.height >= ownerWin.innerHeight * 0.6) {
         return true;
       }
     }
@@ -1999,16 +2230,18 @@ function isBlockingOverlayElement(node: Element, targetEl: Element): boolean {
   return false;
 }
 
-/**
- * Hit-test whether `el` is visible, scrolled behind a non-overlay chrome bar (e.g. sticky
- * header), or genuinely covered by an open modal/drawer overlay. Ignores our Shadow DOM host.
- */
-function classifyOcclusion(el: Element, rect: DOMRect, hostElement: Element): 'visible' | 'scrolled' | 'occluded' {
-  if (typeof document.elementsFromPoint !== 'function') return 'visible';
+function classifyOcclusionInDoc(
+  doc: Document,
+  win: Window,
+  el: Element,
+  rect: DOMRect,
+  hostElement: Element,
+): 'visible' | 'scrolled' | 'occluded' {
+  if (typeof doc.elementsFromPoint !== 'function') return 'visible';
   const minX = Math.max(0, rect.left + 2);
-  const maxX = Math.min(window.innerWidth - 1, rect.right - 2);
+  const maxX = Math.min(win.innerWidth - 1, rect.right - 2);
   const minY = Math.max(0, rect.top + 2);
-  const maxY = Math.min(window.innerHeight - 1, rect.bottom - 2);
+  const maxY = Math.min(win.innerHeight - 1, rect.bottom - 2);
   if (minX > maxX || minY > maxY) return 'scrolled';
 
   const points: Array<[number, number]> = [
@@ -2021,7 +2254,7 @@ function classifyOcclusion(el: Element, rect: DOMRect, hostElement: Element): 'v
 
   let hitOverlay = false;
   for (const [px, py] of points) {
-    const stack = document.elementsFromPoint(px, py);
+    const stack = doc.elementsFromPoint(px, py);
     const top = stack.find((node) => node !== hostElement && !hostElement.contains(node));
     if (!top) continue;
     if (top === el || el.contains(top)) return 'visible';
@@ -2030,11 +2263,38 @@ function classifyOcclusion(el: Element, rect: DOMRect, hostElement: Element): 'v
   return hitOverlay ? 'occluded' : 'scrolled';
 }
 
+/**
+ * Hit-test whether `el` is visible, scrolled behind a non-overlay chrome bar (e.g. sticky
+ * header), or genuinely covered by an open modal/drawer overlay. Ignores our Shadow DOM host.
+ */
+function classifyOcclusion(el: Element, topRect: DOMRect, hostElement: Element): 'visible' | 'scrolled' | 'occluded' {
+  const ownerDoc = el.ownerDocument ?? document;
+  const ownerWin = ownerDoc.defaultView ?? window;
+  if (ownerDoc !== document) {
+    // 1. Check whether the element is occluded inside its own iframe document
+    const localOcc = classifyOcclusionInDoc(ownerDoc, ownerWin, el, el.getBoundingClientRect(), hostElement);
+    if (localOcc !== 'visible') return localOcc;
+    // 2. Check whether the outermost containing iframe is occluded in the top document at `topRect`
+    const chain = getFrameChain(el);
+    if (chain.length > 0) {
+      return classifyOcclusionInDoc(document, window, chain[0], topRect, hostElement);
+    }
+    return 'visible';
+  }
+  return classifyOcclusionInDoc(document, window, el, topRect, hostElement);
+}
+
 function isOccluded(el: Element, rect: DOMRect, hostElement: Element): boolean {
   return classifyOcclusion(el, rect, hostElement) === 'occluded';
 }
 
-function pinGeometry(t: CommentThread, r: ResolvedAnchor | undefined, rightLimit: number, hostElement: Element): PinGeo {
+function pinGeometry(
+  t: CommentThread,
+  r: ResolvedAnchor | undefined,
+  rightLimit: number,
+  hostElement: Element,
+  remote?: RemoteResolvedPin,
+): PinGeo {
   const hiddenGeo = (orphan: boolean, hiddenReason: HiddenReason): PinGeo => ({
     x: 0,
     y: 0,
@@ -2048,7 +2308,7 @@ function pinGeometry(t: CommentThread, r: ResolvedAnchor | undefined, rightLimit
 
   const el = r?.element;
   if (el && el.isConnected) {
-    const rect = el.getBoundingClientRect();
+    const rect = getTopViewportRect(el);
     if (rect.width === 0 && rect.height === 0) {
       const inOverlay = Boolean(t.anchor.overlayContext || detectOverlayContext(el));
       return hiddenGeo(false, inOverlay ? 'hidden-overlay' : 'hidden');
@@ -2059,6 +2319,34 @@ function pinGeometry(t: CommentThread, r: ResolvedAnchor | undefined, rightLimit
     const occlusion = classifyOcclusion(el, rect, hostElement);
     if (occlusion !== 'visible') {
       return hiddenGeo(false, occlusion);
+    }
+    const baseRight = rect.right - 6;
+    const flipped = baseRight + 34 > rightLimit;
+    const x = flipped ? Math.min(rect.right - 2, rightLimit - 8) : baseRight;
+    const below = rect.top + 8 < 36;
+    const y = below ? Math.min(rect.bottom - 8, window.innerHeight - 36) : rect.top + 8;
+
+    if (y < 0 || y > window.innerHeight + 30 || x < -30 || x > rightLimit) {
+      return hiddenGeo(false, 'scrolled');
+    }
+    return { x, y, rect, orphan: false, hidden: false, flipped, below };
+  }
+
+  // Cross-origin iframe element resolved via TopFrameBridge
+  if (remote?.found) {
+    if (remote.hiddenReason) {
+      return hiddenGeo(false, remote.hiddenReason);
+    }
+    const rect = remote.rect;
+    if (!rect || (rect.width === 0 && rect.height === 0)) {
+      return hiddenGeo(false, t.anchor.overlayContext ? 'hidden-overlay' : 'hidden');
+    }
+    if (!isRectInView(rect, rightLimit)) {
+      return hiddenGeo(false, 'scrolled');
+    }
+    const topOcclusion = classifyOcclusionInDoc(document, window, remote.iframe, rect, hostElement);
+    if (topOcclusion !== 'visible') {
+      return hiddenGeo(false, topOcclusion);
     }
     const baseRight = rect.right - 6;
     const flipped = baseRight + 34 > rightLimit;

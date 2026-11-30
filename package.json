@@ -1,6 +1,6 @@
 {
   "name": "marklet",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": true,
   "description": "Marklet — Async Design Reviews for Web Prototypes. Figma-style feedback on any web prototype. Send your team a link for async reviews, merge comments, and export for AI.",
   "type": "module",

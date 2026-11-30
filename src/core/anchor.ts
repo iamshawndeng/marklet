@@ -25,6 +25,125 @@ const attrValue = (v: string): string => `"${v.replace(/["\\]/g, '\\$&')}"`;
 
 const isElement = (n: unknown): n is Element => !!n && (n as Node).nodeType === 1;
 
+/** Return `frame.contentDocument` if `frame` is a same-origin / srcdoc <iframe>, else `null`. */
+export function getAccessibleFrameDocument(frame: Element): Document | null {
+  if (frame.tagName !== 'IFRAME') return null;
+  try {
+    const doc = (frame as HTMLIFrameElement).contentDocument;
+    if (!doc || !doc.documentElement) return null;
+    return doc;
+  } catch {
+    return null;
+  }
+}
+
+/** Collect `root` plus all accessible (same-origin / srcdoc) nested iframe documents. */
+export function getAllAccessibleDocuments(root: Document = document): Document[] {
+  const docs: Document[] = [root];
+  const queue: Document[] = [root];
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    let frames: NodeListOf<HTMLIFrameElement>;
+    try {
+      frames = cur.querySelectorAll('iframe');
+    } catch {
+      continue;
+    }
+    for (const f of Array.from(frames)) {
+      const childDoc = getAccessibleFrameDocument(f);
+      if (childDoc && !docs.includes(childDoc)) {
+        docs.push(childDoc);
+        queue.push(childDoc);
+      }
+    }
+  }
+  return docs;
+}
+
+/**
+ * Return the chain of containing <iframe> elements from the top window down to `el`,
+ * or an empty array if `el` lives in the top document.
+ */
+export function getFrameChain(el: Element): HTMLIFrameElement[] {
+  const chain: HTMLIFrameElement[] = [];
+  let win: Window | null = el.ownerDocument?.defaultView ?? null;
+  while (win && win !== window) {
+    let frame: Element | null = null;
+    try {
+      frame = win.frameElement;
+    } catch {
+      break;
+    }
+    if (!frame || frame.tagName !== 'IFRAME') break;
+    chain.unshift(frame as HTMLIFrameElement);
+    win = frame.ownerDocument?.defaultView ?? null;
+  }
+  return chain;
+}
+
+/**
+ * Map `el.getBoundingClientRect()` into top-level viewport coordinates,
+ * accounting for nested iframes, iframe borders/padding, and CSS transforms.
+ */
+export function getTopViewportRect(el: Element): DOMRect {
+  const r = el.getBoundingClientRect();
+  let left = r.left;
+  let top = r.top;
+  let width = r.width;
+  let height = r.height;
+
+  let win: Window | null = el.ownerDocument?.defaultView ?? null;
+  while (win && win !== window) {
+    let frame: HTMLIFrameElement | null = null;
+    try {
+      frame = win.frameElement as HTMLIFrameElement | null;
+    } catch {
+      break;
+    }
+    if (!frame) break;
+    const fr = frame.getBoundingClientRect();
+    const parentWin = frame.ownerDocument?.defaultView;
+    const cs = parentWin?.getComputedStyle(frame);
+    const borderL = cs ? parseFloat(cs.borderLeftWidth) || 0 : 0;
+    const borderT = cs ? parseFloat(cs.borderTopWidth) || 0 : 0;
+    const padL = cs ? parseFloat(cs.paddingLeft) || 0 : 0;
+    const padT = cs ? parseFloat(cs.paddingTop) || 0 : 0;
+    const ow = frame.offsetWidth;
+    const oh = frame.offsetHeight;
+    const scaleX = ow > 0 ? fr.width / ow : 1;
+    const scaleY = oh > 0 ? fr.height / oh : 1;
+
+    left = fr.left + (borderL + padL + left) * scaleX;
+    top = fr.top + (borderT + padT + top) * scaleY;
+    width = width * scaleX;
+    height = height * scaleY;
+
+    win = parentWin ?? null;
+  }
+  return new DOMRect(left, top, width, height);
+}
+
+/** Resolve a `framePath` (array of iframe selectors) to the target Document, or `null`. */
+export function resolveFrameDocument(framePath: string[], root: ParentNode = document): Document | null {
+  let curRoot: ParentNode = root;
+  for (const frameSel of framePath) {
+    let frame: Element | null = safeQuery(frameSel, curRoot);
+    if (!frame || frame.tagName !== 'IFRAME') {
+      // Fallback: if there is a single accessible iframe in this document, use it
+      const allFrames = Array.from(curRoot.querySelectorAll('iframe')).filter((f) => getAccessibleFrameDocument(f));
+      if (allFrames.length === 1) {
+        frame = allFrames[0];
+      } else {
+        return null;
+      }
+    }
+    const childDoc = getAccessibleFrameDocument(frame);
+    if (!childDoc) return null;
+    curRoot = childDoc;
+  }
+  return curRoot as Document;
+}
+
 export function getTestId(el: Element): { attr: string; value: string } | null {
   for (const attr of TEST_ID_ATTRS) {
     const value = el.getAttribute(attr);
@@ -179,7 +298,7 @@ function getDocSize() {
 }
 
 export function captureBoundingBox(el: Element): AnchorBoundingBox {
-  const r = el.getBoundingClientRect();
+  const r = getTopViewportRect(el);
   const { docWidth, docHeight } = getDocSize();
   const pageX = r.left + window.scrollX;
   const pageY = r.top + window.scrollY;
@@ -228,10 +347,11 @@ export function detectOverlayContext(el: Element): AnchorOverlayContext | undefi
     overlay.classList.contains('drawer-backdrop') ||
     /drawer|sheet/i.test(overlay.id + ' ' + overlay.className);
 
+  const ownerDoc = el.ownerDocument ?? document;
   let title: string | undefined;
   const labelledBy = overlay.getAttribute('aria-labelledby');
   if (labelledBy) {
-    const labelEl = document.getElementById(labelledBy);
+    const labelEl = ownerDoc.getElementById(labelledBy);
     if (labelEl) title = collapse(labelEl.textContent ?? '').slice(0, 60) || undefined;
   }
   if (!title) {
@@ -249,7 +369,29 @@ export function detectOverlayContext(el: Element): AnchorOverlayContext | undefi
 /* Anchor generation                                                  */
 /* ================================================================== */
 
-export function generateAnchor(el: Element, root: ParentNode = document): ElementAnchor {
+export function buildFrameSelector(frame: HTMLIFrameElement): string {
+  const ownerDoc = frame.ownerDocument ?? document;
+  const tid = getTestId(frame);
+  if (tid) {
+    const sel = `[${tid.attr}=${attrValue(tid.value)}]`;
+    if (isUniqueMatch(sel, frame, ownerDoc)) return sel;
+  }
+  if (frame.id && isStableId(frame.id)) {
+    const sel = `#${cssEscape(frame.id)}`;
+    if (isUniqueMatch(sel, frame, ownerDoc)) return sel;
+  }
+  const name = frame.getAttribute('name');
+  if (name) {
+    const sel = `iframe[name=${attrValue(name)}]`;
+    if (isUniqueMatch(sel, frame, ownerDoc)) return sel;
+  }
+  const semantic = buildSemanticSelector(frame, ownerDoc);
+  if (semantic && isUniqueMatch(semantic, frame, ownerDoc)) return semantic;
+  return buildPathSelector(frame);
+}
+
+export function generateAnchor(el: Element, root?: ParentNode): ElementAnchor {
+  const effectiveRoot: ParentNode = root ?? el.ownerDocument ?? document;
   const tid = getTestId(el);
   const pathSelector = buildPathSelector(el);
   let strategy: AnchorStrategy;
@@ -258,15 +400,15 @@ export function generateAnchor(el: Element, root: ParentNode = document): Elemen
   const tidSelector = tid ? `[${tid.attr}=${attrValue(tid.value)}]` : '';
   const idSelector = el.id && isStableId(el.id) ? `#${cssEscape(el.id)}` : '';
 
-  if (tid && isUniqueMatch(tidSelector, el, root)) {
+  if (tid && isUniqueMatch(tidSelector, el, effectiveRoot)) {
     strategy = 'testid';
     selector = tidSelector;
-  } else if (idSelector && isUniqueMatch(idSelector, el, root)) {
+  } else if (idSelector && isUniqueMatch(idSelector, el, effectiveRoot)) {
     strategy = 'id';
     selector = idSelector;
   } else {
-    const semantic = buildSemanticSelector(el, root);
-    if (semantic && isUniqueMatch(semantic, el, root)) {
+    const semantic = buildSemanticSelector(el, effectiveRoot);
+    if (semantic && isUniqueMatch(semantic, el, effectiveRoot)) {
       strategy = 'semantic';
       selector = semantic;
     } else {
@@ -274,6 +416,9 @@ export function generateAnchor(el: Element, root: ParentNode = document): Elemen
       selector = pathSelector;
     }
   }
+
+  const chain = getFrameChain(el);
+  const framePath = chain.length > 0 ? chain.map((f) => buildFrameSelector(f)) : undefined;
 
   return {
     strategy,
@@ -286,6 +431,7 @@ export function generateAnchor(el: Element, root: ParentNode = document): Elemen
     textSnippet: getTextSnippet(el),
     attributes: collectAttributes(el),
     overlayContext: detectOverlayContext(el),
+    ...(framePath ? { framePath } : {}),
     boundingBox: captureBoundingBox(el),
   };
 }
@@ -310,6 +456,13 @@ function textMatches(el: Element, snippet: string): boolean {
 }
 
 export function resolveAnchor(anchor: ElementAnchor, root: ParentNode = document): ResolvedAnchor {
+  let targetRoot: ParentNode = root;
+  if (anchor.framePath && anchor.framePath.length > 0) {
+    const frameDoc = resolveFrameDocument(anchor.framePath, root);
+    if (!frameDoc) return { element: null, matchedBy: 'none', confidence: 0 };
+    targetRoot = frameDoc;
+  }
+
   const tag = anchor.tagName.toUpperCase();
   const candidates: Array<{ sel: string; by: AnchorStrategy; base: number; strictText: boolean }> = [];
 
@@ -325,7 +478,7 @@ export function resolveAnchor(anchor: ElementAnchor, root: ParentNode = document
   candidates.push({ sel: anchor.pathSelector, by: 'path', base: 0.6, strictText: true });
 
   for (const c of candidates) {
-    const el = safeQuery(c.sel, root);
+    const el = safeQuery(c.sel, targetRoot);
     if (!el || el.tagName !== tag) continue;
     const textOk = textMatches(el, anchor.textSnippet);
     if (!textOk && c.strictText) continue;
@@ -337,9 +490,9 @@ export function resolveAnchor(anchor: ElementAnchor, root: ParentNode = document
     const bb = anchor.boundingBox;
     let best: Element | null = null;
     let bestDist = Infinity;
-    for (const el of Array.from(root.querySelectorAll(anchor.tagName))) {
+    for (const el of Array.from(targetRoot.querySelectorAll(anchor.tagName))) {
       if (getTextSnippet(el) !== anchor.textSnippet) continue;
-      const r = el.getBoundingClientRect();
+      const r = getTopViewportRect(el);
       const d = Math.hypot(r.left + window.scrollX - bb.pageX, r.top + window.scrollY - bb.pageY);
       if (d < bestDist) {
         bestDist = d;
@@ -371,8 +524,20 @@ export function describeElement(el: Element): string {
 /* ================================================================== */
 
 export interface PickResult {
-  element: Element;
+  element: Element | null;
   anchor: ElementAnchor;
+  /** Top-viewport rect when picked from a cross-origin iframe where `element` is null. */
+  remoteRect?: DOMRect;
+}
+
+export function firstVisibleChild(el: Element): Element | null {
+  for (const child of Array.from(el.children)) {
+    const tag = child.tagName;
+    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') continue;
+    const r = child.getBoundingClientRect();
+    if (r.width > 0 || r.height > 0) return child;
+  }
+  return null;
 }
 
 export interface ElementPickerOptions {
@@ -382,6 +547,10 @@ export interface ElementPickerOptions {
   ignoreHost?: Element;
   onPick: (result: PickResult) => void;
   onCancel?: () => void;
+  /** Optional predicate returning true if a cross-origin iframe is managed by the frame bridge. */
+  isBridgedFrame?: (iframe: HTMLIFrameElement) => boolean;
+  /** Optional handler to forward ↑/↓/Enter keys to a bridged cross-origin iframe when top focus holds the keyboard. */
+  onExternalKey?: (key: 'ArrowUp' | 'ArrowDown' | 'Enter') => boolean;
   accentColor?: string;
   /** Root used for uniqueness checks (defaults to document). */
   root?: ParentNode;
@@ -402,6 +571,7 @@ export class ElementPicker {
   private box: HTMLDivElement | null = null;
   private tip: HTMLDivElement | null = null;
   private raf = 0;
+  private attachedWindows = new Set<Window>();
 
   constructor(opts: ElementPickerOptions) {
     this.opts = opts;
@@ -415,26 +585,14 @@ export class ElementPicker {
     if (this.active) return;
     this.active = true;
     this.mountVisuals();
-    window.addEventListener('mousemove', this.onMove, true);
-    window.addEventListener('click', this.onClick, true);
-    window.addEventListener('keydown', this.onKey, true);
-    window.addEventListener('scroll', this.onScroll, true);
-    window.addEventListener('resize', this.onScroll);
-    BLOCKED_EVENTS.forEach((t) => window.addEventListener(t, this.block, true));
-    this.setCursor(true);
+    this.attachAllFrames();
   }
 
   stop(): void {
     if (!this.active) return;
     this.active = false;
-    window.removeEventListener('mousemove', this.onMove, true);
-    window.removeEventListener('click', this.onClick, true);
-    window.removeEventListener('keydown', this.onKey, true);
-    window.removeEventListener('scroll', this.onScroll, true);
-    window.removeEventListener('resize', this.onScroll);
-    BLOCKED_EVENTS.forEach((t) => window.removeEventListener(t, this.block, true));
+    this.detachAllFrames();
     cancelAnimationFrame(this.raf);
-    this.setCursor(false);
     this.box?.remove();
     this.tip?.remove();
     this.box = this.tip = null;
@@ -443,6 +601,66 @@ export class ElementPicker {
   }
 
   /* ---------------- internals ---------------- */
+
+  private attachAllFrames(): void {
+    for (const doc of getAllAccessibleDocuments(document)) {
+      const win = doc.defaultView;
+      if (win) this.attachWindow(win);
+    }
+  }
+
+  private attachWindow(win: Window): void {
+    if (!this.active || this.attachedWindows.has(win)) return;
+    let doc: Document;
+    try {
+      doc = win.document;
+      if (!doc?.documentElement) return;
+    } catch {
+      return;
+    }
+    this.attachedWindows.add(win);
+    win.addEventListener('mousemove', this.onMove, true);
+    win.addEventListener('click', this.onClick, true);
+    win.addEventListener('keydown', this.onKey, true);
+    win.addEventListener('scroll', this.onScroll, true);
+    win.addEventListener('resize', this.onScroll);
+    doc.addEventListener('load', this.onFrameLoad, true);
+    BLOCKED_EVENTS.forEach((t) => win.addEventListener(t, this.block, true));
+    this.setCursorInDoc(doc, true);
+  }
+
+  private detachAllFrames(): void {
+    for (const win of this.attachedWindows) {
+      try {
+        win.removeEventListener('mousemove', this.onMove, true);
+        win.removeEventListener('click', this.onClick, true);
+        win.removeEventListener('keydown', this.onKey, true);
+        win.removeEventListener('scroll', this.onScroll, true);
+        win.removeEventListener('resize', this.onScroll);
+        win.document?.removeEventListener('load', this.onFrameLoad, true);
+        BLOCKED_EVENTS.forEach((t) => win.removeEventListener(t, this.block, true));
+        if (win.document) this.setCursorInDoc(win.document, false);
+      } catch {
+        /* ignore detached/cross-origin frame */
+      }
+    }
+    this.attachedWindows.clear();
+  }
+
+  private onFrameLoad = (e: Event) => {
+    if (!this.active) return;
+    const t = e.target as Element | null;
+    if (t && t.tagName === 'IFRAME') {
+      const childDoc = getAccessibleFrameDocument(t);
+      if (childDoc?.defaultView) {
+        this.attachWindow(childDoc.defaultView);
+        // Also attach any nested iframes inside it
+        for (const nested of getAllAccessibleDocuments(childDoc)) {
+          if (nested.defaultView) this.attachWindow(nested.defaultView);
+        }
+      }
+    }
+  };
 
   private isOwnEvent(e: Event): boolean {
     const host = this.opts.ignoreHost;
@@ -462,6 +680,16 @@ export class ElementPicker {
       return;
     }
     const t = this.targetOf(e);
+    if (t && t.tagName === 'IFRAME') {
+      const childDoc = getAccessibleFrameDocument(t);
+      if (childDoc?.defaultView) {
+        this.attachWindow(childDoc.defaultView);
+        return;
+      }
+      if (this.opts.isBridgedFrame?.(t as HTMLIFrameElement)) {
+        return;
+      }
+    }
     if (t !== this.current) {
       this.childStack = [];
       this.highlight(t);
@@ -487,7 +715,7 @@ export class ElementPicker {
     e.stopImmediatePropagation();
     const el = this.current ?? this.targetOf(e);
     if (!el) return;
-    const anchor = generateAnchor(el, this.opts.root ?? document);
+    const anchor = generateAnchor(el, this.opts.root);
     this.stop();
     this.opts.onPick({ element: el, anchor });
   };
@@ -500,24 +728,34 @@ export class ElementPicker {
       this.opts.onCancel?.();
       return;
     }
-    if (!this.current) return;
+    if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown' && e.key !== 'Enter') return;
+    if (!this.current) {
+      if (this.opts.onExternalKey?.(e.key)) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+      return;
+    }
     if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      e.stopPropagation();
       const parent = this.current.parentElement;
       if (parent && parent.tagName !== 'BODY' && parent.tagName !== 'HTML') {
-        e.preventDefault();
         this.childStack.push(this.current);
         this.highlight(parent);
       }
     } else if (e.key === 'ArrowDown') {
-      const child = this.childStack.pop();
+      e.preventDefault();
+      e.stopPropagation();
+      const child = this.childStack.pop() ?? firstVisibleChild(this.current);
       if (child) {
-        e.preventDefault();
         this.highlight(child);
       }
     } else if (e.key === 'Enter') {
       e.preventDefault();
+      e.stopPropagation();
       const el = this.current;
-      const anchor = generateAnchor(el, this.opts.root ?? document);
+      const anchor = generateAnchor(el, this.opts.root);
       this.stop();
       this.opts.onPick({ element: el, anchor });
     }
@@ -564,15 +802,22 @@ export class ElementPicker {
     this.tip = tip;
   }
 
-  private highlight(el: Element | null) {
-    this.current = el;
+  /** Render highlight box + tooltip for an element inside a bridged cross-origin iframe. */
+  showExternalHighlight(rect: DOMRect | null, labelText?: string, hintText?: string): void {
+    this.current = null;
+    this.childStack = [];
     const { box, tip } = this;
     if (!box || !tip) return;
-    if (!el) {
+    if (!rect) {
       box.style.display = tip.style.display = 'none';
       return;
     }
-    const r = el.getBoundingClientRect();
+    this.renderVisualBox(rect, labelText ?? 'element', `${Math.round(rect.width)} × ${Math.round(rect.height)} · ${hintText ?? 'selector'} · iframe`);
+  }
+
+  private renderVisualBox(r: DOMRect, labelText: string, metaText: string) {
+    const { box, tip } = this;
+    if (!box || !tip) return;
     Object.assign(box.style, {
       display: 'block',
       left: `${r.left}px`,
@@ -581,14 +826,12 @@ export class ElementPicker {
       height: `${r.height}px`,
     });
 
-    const tid = getTestId(el);
-    const hint = tid ? 'testid' : el.id && isStableId(el.id) ? 'id' : 'selector';
     tip.textContent = '';
     const label = document.createElement('span');
-    label.textContent = describeElement(el);
+    label.textContent = labelText;
     label.style.fontWeight = '600';
     const meta = document.createElement('span');
-    meta.textContent = `  ${Math.round(r.width)} × ${Math.round(r.height)} · ${hint}`;
+    meta.textContent = `  ${metaText}`;
     meta.style.opacity = '0.88';
     tip.append(label, meta);
     tip.style.display = 'block';
@@ -600,16 +843,38 @@ export class ElementPicker {
     tip.style.left = `${left}px`;
   }
 
-  private setCursor(on: boolean) {
-    const existing = document.getElementById(CURSOR_STYLE_ID);
+  private highlight(el: Element | null) {
+    this.current = el;
+    const { box, tip } = this;
+    if (!box || !tip) return;
+    if (!el || !el.isConnected) {
+      box.style.display = tip.style.display = 'none';
+      return;
+    }
+    const r = getTopViewportRect(el);
+    const isCrossOriginFrame = el.tagName === 'IFRAME' && !getAccessibleFrameDocument(el);
+    const inFrame = getFrameChain(el).length > 0;
+    const tid = getTestId(el);
+    const hint = isCrossOriginFrame
+      ? 'cross-origin iframe · enable in popup'
+      : tid
+        ? 'testid'
+        : el.id && isStableId(el.id)
+          ? 'id'
+          : 'selector';
+    this.renderVisualBox(r, describeElement(el), `${Math.round(r.width)} × ${Math.round(r.height)} · ${hint}${inFrame ? ' · iframe' : ''}`);
+  }
+
+  private setCursorInDoc(doc: Document, on: boolean) {
+    const existing = doc.getElementById(CURSOR_STYLE_ID);
     if (!on) {
       existing?.remove();
       return;
     }
     if (existing) return;
-    const style = document.createElement('style');
+    const style = doc.createElement('style');
     style.id = CURSOR_STYLE_ID;
     style.textContent = '*{cursor:crosshair !important}';
-    (document.head ?? document.documentElement).appendChild(style);
+    (doc.head ?? doc.documentElement).appendChild(style);
   }
 }

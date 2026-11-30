@@ -22,6 +22,14 @@ const SendIcon = () => (
   </svg>
 );
 
+const FrameIcon = () => (
+  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <rect x="2" y="2.5" width="12" height="11" rx="2" />
+    <path d="M2 5.5h12" />
+    <rect x="4.5" y="7.75" width="7" height="3.5" rx="0.8" />
+  </svg>
+);
+
 const HelpIcon = () => (
   <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
     <circle cx="8" cy="8" r="6" />
@@ -127,6 +135,8 @@ function PopupApp() {
   const [tab, setTab] = useState<TabInfo | null>(null);
   const [unsupported, setUnsupported] = useState(false);
   const [activeOnTab, setActiveOnTab] = useState(false);
+  const [hasCrossOriginIframe, setHasCrossOriginIframe] = useState(false);
+  const [iframeAccessGranted, setIframeAccessGranted] = useState(false);
   const [fileAccessAllowed, setFileAccessAllowed] = useState(true);
   const [recent, setRecent] = useState<PageSummary[]>([]);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -141,7 +151,7 @@ function PopupApp() {
   const version = chrome.runtime.getManifest().version;
 
   const refresh = async () => {
-    const [[active], pages, fileAllowed] = await Promise.all([
+    const [[active], pages, fileAllowed, iframeGranted] = await Promise.all([
       chrome.tabs.query({ active: true, currentWindow: true }),
       listRecentPages(),
       new Promise<boolean>((resolve) => {
@@ -151,10 +161,16 @@ function PopupApp() {
           resolve(true);
         }
       }),
+      chrome.permissions
+        ? chrome.permissions
+            .contains({ origins: ['https://*/*', 'http://*/*'] })
+            .catch(() => false)
+        : Promise.resolve(false),
     ]);
 
     setRecent(pages);
     setFileAccessAllowed(fileAllowed);
+    setIframeAccessGranted(Boolean(iframeGranted));
 
     if (active?.id !== undefined && active.url) {
       const pageKey = resolvePageKeyFromUrl(active.url);
@@ -171,17 +187,20 @@ function PopupApp() {
 
         try {
           const state = (await chrome.tabs.sendMessage(active.id, { type: 'MARKLET_GET_STATE' })) as
-            | { enabled?: boolean }
+            | { enabled?: boolean; hasCrossOriginIframe?: boolean }
             | undefined;
           setActiveOnTab(Boolean(state?.enabled));
+          setHasCrossOriginIframe(Boolean(state?.hasCrossOriginIframe));
         } catch {
           setActiveOnTab(false);
+          setHasCrossOriginIframe(false);
         }
         return;
       }
     }
     setTab(null);
     setActiveOnTab(false);
+    setHasCrossOriginIframe(false);
     setUnsupported(true);
   };
 
@@ -232,6 +251,40 @@ function PopupApp() {
   const flashStatus = (msg: string) => {
     setStatus(msg);
     window.setTimeout(() => setStatus(null), 2600);
+  };
+
+  const toggleIframeAccess = async () => {
+    if (busy || !chrome.permissions) return;
+    setBusy(true);
+    try {
+      if (iframeAccessGranted) {
+        const removed = await chrome.permissions.remove({ origins: ['https://*/*', 'http://*/*'] });
+        if (removed) {
+          setIframeAccessGranted(false);
+          flashStatus('Embedded iframe access turned off.');
+        }
+      } else {
+        const granted = await chrome.permissions.request({ origins: ['https://*/*', 'http://*/*'] });
+        if (granted) {
+          setIframeAccessGranted(true);
+          setHasCrossOriginIframe(false);
+          if (tab && activeOnTab) {
+            await chrome.runtime.sendMessage({
+              type: 'MARKLET_ACTIVATE_TAB',
+              tabId: tab.id,
+              action: 'pick',
+            });
+          }
+          flashStatus('Embedded iframe access enabled.');
+        } else {
+          flashStatus('Iframe access was not granted.');
+        }
+      }
+    } catch {
+      flashStatus('Unable to update iframe access.');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const openSidebar = async () => {
@@ -597,6 +650,31 @@ function PopupApp() {
           </>
         ) : null}
         {status && <div class="status">{status}</div>}
+      </section>
+
+      <section class="sec">
+        <button
+          class={`iframe-row${iframeAccessGranted ? ' is-on' : hasCrossOriginIframe ? ' is-needed' : ''}`}
+          role="switch"
+          aria-checked={iframeAccessGranted}
+          disabled={busy}
+          onClick={toggleIframeAccess}
+        >
+          <span class="iframe-icon">
+            <FrameIcon />
+          </span>
+          <span class="iframe-copy">
+            <div class="iframe-title">Embedded iframes</div>
+            <div class="iframe-sub">
+              {iframeAccessGranted
+                ? 'On · pick elements inside prototype iframes'
+                : hasCrossOriginIframe
+                  ? 'Cross-origin iframe detected — turn on'
+                  : 'Off · allow picking inside cross-origin iframes'}
+            </div>
+          </span>
+          <span class={`switch${iframeAccessGranted ? ' is-on' : ''}`} aria-hidden="true" />
+        </button>
       </section>
 
       <section class="sec">
