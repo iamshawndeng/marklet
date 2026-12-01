@@ -23,6 +23,9 @@ export interface UserProfile {
   /** Optional avatar accent color (CSS color). */
   color?: string;
   avatarUrl?: string;
+  /** Optional signed-in email & provider (present when authenticated with Microsoft or Google). */
+  email?: string;
+  provider?: 'microsoft' | 'google';
 }
 
 export interface AuthAdapter {
@@ -31,6 +34,10 @@ export interface AuthAdapter {
   useSelfNote(): Promise<UserProfile>;
   /** Switch to a named reviewer. */
   setNickname(name: string): Promise<UserProfile>;
+  /** Optional OAuth sign-in (implemented by browser extension shell). */
+  signIn?(provider: 'microsoft' | 'google'): Promise<{ ok: true; user: UserProfile } | { ok: false; error: string }>;
+  /** Optional OAuth sign-out (implemented by browser extension shell). */
+  signOut?(): Promise<UserProfile>;
   /** Subscribe to identity changes. Returns an unsubscribe function. */
   onChange?(listener: (user: UserProfile) => void): () => void;
 }
@@ -70,6 +77,14 @@ export interface AnchorOverlayContext {
   triggerLabel?: string;
 }
 
+/** Optional active SPA tab / nav view captured at pin time so Locate can auto-switch back to it. */
+export interface AnchorViewContext {
+  /** Human-readable tab / nav label (e.g. "Discover", "Manage"). */
+  label: string;
+  /** CSS selector for the tab / nav trigger inside the element's document. */
+  selector: string;
+}
+
 /**
  * Composite anchor. Resolution tries the strongest signal first
  * (data-testid → id → semantic selector → structural path) and validates the
@@ -92,6 +107,8 @@ export interface ElementAnchor {
   attributes?: Record<string, string>;
   /** Set when the pinned element was inside a modal, drawer, or <details> panel. */
   overlayContext?: AnchorOverlayContext;
+  /** Set when the pinned element lived under an active SPA tab / nav view (for auto-switching on locate). */
+  viewContext?: AnchorViewContext;
   /**
    * If the pinned element lives inside one or more nested <iframe>s, the CSS
    * selectors of each containing <iframe> from top document down to the element's document.

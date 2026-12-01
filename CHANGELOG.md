@@ -2,6 +2,16 @@
 
 All notable changes to Marklet are documented in this file.
 
+## [0.2.3] - 2026-11-30
+
+### Added
+- **Sign in from the bottom avatar popover**: Added Microsoft & Google OAuth sign-in buttons directly inside the in-page avatar popover alongside **Custom Name** and **Self Note**, and replaced the redundant Custom Name form with a clean signed-in account card + **Sign out** when authenticated.
+- **Auto-switch SPA tabs on Locate**: Captures the active tab/view (`viewContext`) when pinning elements and automatically clicks back to that tab (including inside cross-origin iframes) when locating a comment from another tab.
+
+### Fixed
+- **Iframe share links & false `Missing` badges**: Preserved `framePath` and `viewContext` inside `#marklet=` share links, added a legacy fallback for older share links, and updated the Comments sidebar and ThreadCard to recognize cross-origin iframe pins.
+- **No floating static orphan pins across tabs**: Comments belonging to a different tab/view no longer float statically over unrelated UI while scrolling; they remain accessible in the Comments list (`Not in view`) and snap back automatically when returning to their view.
+
 ## [0.2.2] - 2026-11-30
 
 ### Added

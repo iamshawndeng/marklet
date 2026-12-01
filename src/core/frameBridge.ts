@@ -11,6 +11,7 @@ import {
   buildFrameSelector,
   describeElement,
   detectOverlayContext,
+  findViewTrigger,
   firstVisibleChild,
   generateAnchor,
   getTestId,
@@ -68,7 +69,8 @@ type ToSubframeMsg =
   | { [MARKLET_FRAME_MAGIC]: true; type: 'STOP_PICK' }
   | { [MARKLET_FRAME_MAGIC]: true; type: 'PICK_KEY'; key: 'ArrowUp' | 'ArrowDown' | 'Enter' }
   | { [MARKLET_FRAME_MAGIC]: true; type: 'SYNC_ANCHORS'; items: Array<{ id: string; anchor: ElementAnchor }> }
-  | { [MARKLET_FRAME_MAGIC]: true; type: 'FOCUS_ANCHOR'; id: string };
+  | { [MARKLET_FRAME_MAGIC]: true; type: 'FOCUS_ANCHOR'; id: string }
+  | { [MARKLET_FRAME_MAGIC]: true; type: 'SWITCH_VIEW_AND_FOCUS'; id: string; anchor: ElementAnchor };
 
 type ToTopMsg =
   | { [MARKLET_FRAME_MAGIC]: true; type: 'HELLO' }
@@ -210,11 +212,37 @@ export class TopFrameBridge {
     for (const [win, states] of this.rawStates.entries()) {
       const hit = states.find((s) => s.id === id && s.found);
       if (hit) {
+        const entry = this.frames.get(win);
+        if (entry?.iframe.isConnected) {
+          const fr = entry.iframe.getBoundingClientRect();
+          if (fr.bottom <= 0 || fr.top >= window.innerHeight) {
+            entry.iframe.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          }
+        }
         this.post(win, { [MARKLET_FRAME_MAGIC]: true, type: 'FOCUS_ANCHOR', id });
         return true;
       }
     }
     return false;
+  }
+
+  /** Ask the containing cross-origin iframe to click the recorded SPA tab trigger and scroll to `id`. */
+  switchViewAndFocus(id: string, anchor: ElementAnchor): boolean {
+    if (!anchor.viewContext) return false;
+    let sent = false;
+    for (const entry of this.frames.values()) {
+      if (!entry.iframe.isConnected) continue;
+      if (anchor.framePath?.length && anchor.framePath[0] !== entry.frameSelector && this.frames.size > 1) {
+        continue;
+      }
+      const fr = entry.iframe.getBoundingClientRect();
+      if (fr.bottom <= 0 || fr.top >= window.innerHeight) {
+        entry.iframe.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
+      this.post(entry.win, { [MARKLET_FRAME_MAGIC]: true, type: 'SWITCH_VIEW_AND_FOCUS', id, anchor });
+      sent = true;
+    }
+    return sent;
   }
 
   /** Return all currently resolved cross-origin pins mapped to top-viewport coordinates. */
@@ -303,12 +331,13 @@ export class TopFrameBridge {
 
   private sendAnchorsToFrame(entry: FrameEntry): void {
     if (!entry.iframe.isConnected) return;
-    const matching = this.syncedItems.filter(
-      (item) =>
-        item.anchor.framePath &&
-        item.anchor.framePath.length > 0 &&
-        (item.anchor.framePath[0] === entry.frameSelector || this.frames.size === 1),
-    );
+    const matching = this.syncedItems.filter((item) => {
+      if (item.anchor.framePath && item.anchor.framePath.length > 0) {
+        return item.anchor.framePath[0] === entry.frameSelector || this.frames.size === 1;
+      }
+      // Fallback for legacy share links missing framePath: try resolving in cross-origin iframes
+      return true;
+    });
     this.post(entry.win, {
       [MARKLET_FRAME_MAGIC]: true,
       type: 'SYNC_ANCHORS',
@@ -767,6 +796,31 @@ export function startSubframeAgent(): void {
         window.setTimeout(emitAnchorRects, 300);
         window.setTimeout(emitAnchorRects, 650);
       }
+      return;
+    }
+    if (msg.type === 'SWITCH_VIEW_AND_FOCUS') {
+      const view = msg.anchor.viewContext;
+      if (view) {
+        const trigger = findViewTrigger(view, document);
+        if (trigger) trigger.click();
+      }
+      let scrolled = false;
+      const attempt = () => {
+        resolveAllTracked();
+        emitAnchorRects();
+        if (!scrolled) {
+          const el = resolvedEls.get(msg.id);
+          if (el && el.isConnected) {
+            scrolled = true;
+            el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+            window.setTimeout(emitAnchorRects, 320);
+            window.setTimeout(emitAnchorRects, 680);
+          }
+        }
+      };
+      window.setTimeout(attempt, 120);
+      window.setTimeout(attempt, 350);
+      window.setTimeout(attempt, 700);
     }
   });
 

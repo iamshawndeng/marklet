@@ -19,6 +19,7 @@ import {
   ElementPicker,
   describeElement,
   detectOverlayContext,
+  findViewTrigger,
   generateAnchor,
   getAccessibleFrameDocument,
   getAllAccessibleDocuments,
@@ -552,10 +553,10 @@ export function OverlayApp(props: OverlayAppProps) {
   useEffect(() => {
     if (!enabled) return;
     const frameItems = threads
-      .filter((t) => t.anchor.framePath && t.anchor.framePath.length > 0)
+      .filter((t) => (t.anchor.framePath && t.anchor.framePath.length > 0) || !resolved.get(t.id)?.element)
       .map((t) => ({ id: t.id, anchor: t.anchor }));
     topFrameBridge.syncAnchors(frameItems);
-  }, [enabled, threads, resolveVersion]);
+  }, [enabled, threads, resolved, resolveVersion]);
 
   useEffect(() => {
     if (!pickerActive || !layerRef.current) {
@@ -790,8 +791,28 @@ export function OverlayApp(props: OverlayAppProps) {
       }
     } else if (!el) {
       if (!topFrameBridge.focusAnchor(t.id)) {
-        const bb = t.anchor.boundingBox;
-        window.scrollTo({ top: Math.max(0, bb.pageY - window.innerHeight / 3), behavior: 'smooth' });
+        // Element is not in current DOM — if it recorded a SPA tab/view, auto-switch back to it!
+        if (t.anchor.viewContext) {
+          const targetDoc =
+            (t.anchor.framePath?.length ? resolveFrameDocument(t.anchor.framePath) : null) ?? document;
+          const localTrigger = findViewTrigger(t.anchor.viewContext, targetDoc);
+          if (localTrigger) {
+            localTrigger.click();
+            window.setTimeout(() => {
+              setResolveVersion((v) => v + 1);
+              const nextEl = resolveAnchor(t.anchor).element;
+              if (nextEl && nextEl.isConnected && isRendered(nextEl)) {
+                nextEl.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+              }
+              setTick((n) => n + 1);
+            }, 160);
+          } else {
+            topFrameBridge.switchViewAndFocus(t.id, t.anchor);
+          }
+        } else {
+          const bb = t.anchor.boundingBox;
+          window.scrollTo({ top: Math.max(0, bb.pageY - window.innerHeight / 3), behavior: 'smooth' });
+        }
       }
     }
     clearTimeout(flashTimer.current);
@@ -1021,6 +1042,7 @@ export function OverlayApp(props: OverlayAppProps) {
             mode="preview"
             thread={hoverThread}
             resolved={resolved.get(hoverThread.id)}
+            remotePin={remotePins.get(hoverThread.id)}
             style={placeCard(geos.get(hoverThread.id)!, PREVIEW_W, 130, rightLimit)}
           />
         )}
@@ -1039,6 +1061,7 @@ export function OverlayApp(props: OverlayAppProps) {
               mode="full"
               thread={activeThread}
               resolved={r}
+              remotePin={remotePins.get(activeThread.id)}
               user={user}
               canDelete={!!storage.deleteThread}
               canNavigate={activePeerCount > 1}
@@ -1099,6 +1122,7 @@ export function OverlayApp(props: OverlayAppProps) {
         <Sidebar
           threads={threads}
           resolved={resolved}
+          remotePins={remotePins}
           activeId={activeId}
           tab={sidebarTab}
           onTabChange={setSidebarTab}
@@ -1279,6 +1303,7 @@ interface ThreadCardProps {
   mode: 'preview' | 'full';
   thread: CommentThread;
   resolved?: ResolvedAnchor;
+  remotePin?: RemoteResolvedPin;
   user?: UserProfile;
   canDelete?: boolean;
   canNavigate?: boolean;
@@ -1297,8 +1322,8 @@ interface ThreadCardProps {
 
 function ThreadCard(p: ThreadCardProps) {
   const { thread: t } = p;
-  const orphan = !p.resolved?.element;
-  const lowConfidence = !orphan && (p.resolved?.confidence ?? 1) < 0.6;
+  const orphan = !p.resolved?.element && !p.remotePin?.found;
+  const lowConfidence = !orphan && Boolean(p.resolved?.element) && (p.resolved?.confidence ?? 1) < 0.6;
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [resolvePop, setResolvePop] = useState(false);
   const delTimer = useRef<number>();
@@ -1465,7 +1490,26 @@ function ThreadCard(p: ThreadCardProps) {
           </span>
         </div>
         {t.snapshotDataUrl && <img class="pp-snapshot" src={t.snapshotDataUrl} alt={`Comment #${t.pinNumber} context`} />}
-        {orphan && <div class="pp-warn">Element not found — shown at last known position.</div>}
+        {orphan &&
+          (t.anchor.viewContext ? (
+            <div class="pp-offscreen-bar">
+              <span class="pp-offscreen-msg">
+                <IconLocate />
+                <span>On “{t.anchor.viewContext.label}” view</span>
+              </span>
+              {p.onLocate && (
+                <button class="pp-locate-btn" onClick={p.onLocate}>
+                  Switch &amp; locate
+                </button>
+              )}
+            </div>
+          ) : (
+            <div class="pp-warn">
+              {t.anchor.framePath?.length
+                ? 'Not on current view — switch back to the tab where it was pinned, or enable “Embedded iframes” in the Marklet popup.'
+                : 'Element not on current view — switch back to the tab or state where it was pinned.'}
+            </div>
+          ))}
         {lowConfidence && <div class="pp-warn">Element may have moved.</div>}
         {t.replies.length > 0 && (
           <div class="pp-thread-replies">
@@ -1603,6 +1647,7 @@ function Composer(p: ComposerProps) {
 interface SidebarProps {
   threads: CommentThread[];
   resolved: Map<string, ResolvedAnchor>;
+  remotePins: Map<string, RemoteResolvedPin>;
   activeId: string | null;
   tab: 'open' | 'resolved';
   pagePath: string;
@@ -1726,8 +1771,13 @@ function Sidebar(p: SidebarProps) {
         ) : (
           visible.map((t) => {
             const r = p.resolved.get(t.id);
-            const orphan = !r?.element;
-            const hidden = !orphan && !isRendered(r!.element!);
+            const rp = p.remotePins.get(t.id);
+            const orphan = !r?.element && !rp?.found;
+            const hidden =
+              !orphan &&
+              (r?.element
+                ? !isRendered(r.element)
+                : rp?.hiddenReason === 'hidden' || rp?.hiddenReason === 'hidden-overlay');
             return (
               <button key={t.id} class={cx('pp-item', t.id === p.activeId && 'is-active')} onClick={() => p.onSelect(t)}>
                 <div class="pp-item-head">
@@ -1744,7 +1794,7 @@ function Sidebar(p: SidebarProps) {
                     <span class="pp-chip pp-chip-target" title={t.anchor.selector}>
                       &lt;{t.anchor.tagName}&gt;{t.anchor.textSnippet ? ` “${t.anchor.textSnippet}”` : ''}
                     </span>
-                    {orphan && <span class="pp-chip is-orphan">Missing</span>}
+                    {orphan && <span class="pp-chip is-orphan">Not in view</span>}
                     {hidden && <span class="pp-chip is-orphan">Hidden</span>}
                   </div>
                   {t.replies.length > 0 && (
@@ -1874,11 +1924,20 @@ function UserMenu({
 }) {
   const [mode, setMode] = useState(user.mode);
   const [name, setName] = useState(user.mode === 'named' ? user.name : '');
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
   const nameRef = useRef<HTMLInputElement>(null);
 
+  const isSignedIn = Boolean(user.email || user.provider);
+
   useEffect(() => {
-    if (mode === 'named') nameRef.current?.focus({ preventScroll: true });
-  }, [mode]);
+    setMode(user.mode);
+    if (user.mode === 'named' && !isSignedIn) setName(user.name);
+  }, [user.mode, user.name, isSignedIn]);
+
+  useEffect(() => {
+    if (!isSignedIn && mode === 'named') nameRef.current?.focus({ preventScroll: true });
+  }, [mode, isSignedIn]);
 
   const selectMode = async (next: UserProfile['mode']) => {
     setMode(next);
@@ -1892,6 +1951,33 @@ function UserMenu({
     if (!trimmed) return;
     await auth.setNickname(trimmed);
     onClose();
+  };
+
+  const handleSignIn = async (provider: 'microsoft' | 'google') => {
+    if (!auth.signIn || authBusy) return;
+    setAuthBusy(true);
+    setAuthError(null);
+    try {
+      const res = await auth.signIn(provider);
+      if (res.ok) {
+        onClose();
+      } else {
+        setAuthError(res.error);
+      }
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    if (!auth.signOut || authBusy) return;
+    setAuthBusy(true);
+    setAuthError(null);
+    try {
+      await auth.signOut();
+    } finally {
+      setAuthBusy(false);
+    }
   };
 
   const canConfirm = Boolean(name.trim());
@@ -1908,32 +1994,86 @@ function UserMenu({
 
   return (
     <div class="pp-popover" style={style}>
-      <div class="pp-popover-section">Comment as</div>
-      {option('self-note', 'Self Note', 'Personal design notes')}
-      {option('named', 'Custom Name', 'Collaborator or reviewer')}
-      {mode === 'named' && (
-        <div class="pp-name-box">
-          <input
-            ref={nameRef}
-            placeholder="Your name"
-            maxLength={40}
-            value={name}
-            onInput={(e) => setName(e.currentTarget.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') confirmName();
-              else if (e.key === 'Escape') onClose();
-            }}
-          />
-          <button
-            class="pp-confirm-btn"
-            title="Save (Enter)"
-            aria-label="Save name"
-            disabled={!canConfirm}
-            onClick={confirmName}
-          >
-            <IconCheck />
-          </button>
-        </div>
+      {isSignedIn ? (
+        <>
+          <div class="pp-popover-section">Signed in</div>
+          <div class="pp-acct-card">
+            <Avatar user={user} />
+            <div class="pp-acct-info">
+              <div class="pp-acct-name" title={user.name}>
+                {user.name}
+              </div>
+              {user.email && (
+                <div class="pp-acct-email" title={user.email}>
+                  {user.email}
+                </div>
+              )}
+            </div>
+            {auth.signOut && (
+              <button class="pp-acct-signout" disabled={authBusy} onClick={handleSignOut}>
+                {authBusy ? '…' : 'Sign out'}
+              </button>
+            )}
+          </div>
+        </>
+      ) : (
+        <>
+          {auth.signIn && (
+            <>
+              <div class="pp-popover-section">Sign in</div>
+              <div class="pp-auth-row">
+                <button class="pp-auth-btn" disabled={authBusy} onClick={() => handleSignIn('microsoft')}>
+                  <svg width="13" height="13" viewBox="0 0 21 21" fill="none" aria-hidden="true">
+                    <rect x="1" y="1" width="9" height="9" fill="#F25022" />
+                    <rect x="11" y="1" width="9" height="9" fill="#7FBA00" />
+                    <rect x="1" y="11" width="9" height="9" fill="#00A4EF" />
+                    <rect x="11" y="11" width="9" height="9" fill="#FFB900" />
+                  </svg>
+                  <span>{authBusy ? '…' : 'Microsoft'}</span>
+                </button>
+                <button class="pp-auth-btn" disabled={authBusy} onClick={() => handleSignIn('google')}>
+                  <svg width="13" height="13" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+                    <path d="M17.64 9.2c0-.64-.06-1.25-.16-1.84H9v3.48h4.84a4.14 4.14 0 0 1-1.8 2.72v2.26h2.92c1.7-1.57 2.68-3.88 2.68-6.62Z" fill="#4285F4" />
+                    <path d="M9 18c2.43 0 4.47-.8 5.96-2.18l-2.92-2.26c-.8.54-1.83.86-3.04.86-2.34 0-4.33-1.58-5.04-3.71H.96v2.33A9 9 0 0 0 9 18Z" fill="#34A853" />
+                    <path d="M3.96 10.71A5.41 5.41 0 0 1 3.68 9c0-.59.1-1.17.28-1.71V4.96H.96A9 9 0 0 0 0 9c0 1.45.35 2.82.96 4.04l3-2.33Z" fill="#FBBC05" />
+                    <path d="M9 3.58c1.32 0 2.51.45 3.44 1.35l2.58-2.59C13.46.89 11.43 0 9 0A9 9 0 0 0 .96 4.96l3 2.33C4.67 5.16 6.66 3.58 9 3.58Z" fill="#EA4335" />
+                  </svg>
+                  <span>{authBusy ? '…' : 'Google'}</span>
+                </button>
+              </div>
+              <div class="pp-auth-hint">Sync your real name &amp; avatar</div>
+              {authError && <div class="pp-auth-err">{authError}</div>}
+              <div class="pp-popover-divider" />
+            </>
+          )}
+          <div class="pp-popover-section">Or comment as</div>
+          {option('named', 'Custom Name', 'Quick nickname without signing in')}
+          {mode === 'named' && (
+            <div class="pp-name-box">
+              <input
+                ref={nameRef}
+                placeholder="Your name"
+                maxLength={40}
+                value={name}
+                onInput={(e) => setName(e.currentTarget.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') confirmName();
+                  else if (e.key === 'Escape') onClose();
+                }}
+              />
+              <button
+                class="pp-confirm-btn"
+                title="Save (Enter)"
+                aria-label="Save name"
+                disabled={!canConfirm}
+                onClick={confirmName}
+              >
+                <IconCheck />
+              </button>
+            </div>
+          )}
+          {option('self-note', 'Self Note', 'Personal design notes')}
+        </>
       )}
       <div class="pp-popover-divider" />
       <div class="pp-popover-section">Display</div>
@@ -2359,17 +2499,9 @@ function pinGeometry(
     }
     return { x, y, rect, orphan: false, hidden: false, flipped, below };
   }
-  const bb = t.anchor.boundingBox;
-  const baseRight = bb.pageX + bb.width - window.scrollX - 6;
-  const flipped = baseRight + 34 > rightLimit;
-  const x = flipped ? Math.min(bb.pageX + bb.width - window.scrollX - 2, rightLimit - 8) : baseRight;
-  const rawY = bb.pageY - window.scrollY + 8;
-  const below = rawY < 36 && rawY > -30;
-  const y = rawY;
-  if (y < 0 || y > window.innerHeight + 30 || x < -30 || x > rightLimit) {
-    return hiddenGeo(true, 'scrolled');
-  }
-  return { x, y, rect: null, orphan: true, hidden: false, flipped, below };
+  // Unresolved / orphan thread (e.g. element lives on another tab/view or was removed):
+  // Never float stale static pins over unrelated UI; keep the thread accessible in the Comments sidebar.
+  return hiddenGeo(true, 'hidden');
 }
 
 function placeCard(g: PinGeo, width: number, estHeight: number, rightLimit: number): JSX.CSSProperties {

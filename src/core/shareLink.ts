@@ -134,6 +134,8 @@ function compactAnchor(a: ElementAnchor): ElementAnchor {
     tagName: a.tagName,
     textSnippet: a.textSnippet,
     ...(a.overlayContext ? { overlayContext: a.overlayContext } : {}),
+    ...(a.viewContext ? { viewContext: a.viewContext } : {}),
+    ...(a.framePath && a.framePath.length > 0 ? { framePath: a.framePath } : {}),
     boundingBox: {
       pageX: Math.round(bb.pageX),
       pageY: Math.round(bb.pageY),

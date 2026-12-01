@@ -995,6 +995,94 @@
   line-height: 1.3;
 }
 
+/* Sign-in & signed-in account inside bottom avatar popover */
+.pp-auth-row {
+  display: flex;
+  gap: 8px;
+}
+.pp-auth-btn {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--pp-border);
+  background: var(--pp-bg-subtle);
+  color: var(--pp-text);
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  transition: background 110ms ease, border-color 110ms ease;
+}
+.pp-auth-btn:hover:not(:disabled) {
+  background: var(--pp-bg-hover);
+  border-color: var(--pp-border-strong, var(--pp-border));
+}
+.pp-auth-btn:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+.pp-auth-hint {
+  font-size: 11px;
+  color: var(--pp-text-3);
+  margin-top: -4px;
+}
+.pp-auth-err {
+  font-size: 11px;
+  color: var(--pp-danger, #c44536);
+  line-height: 1.35;
+}
+.pp-acct-card {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--pp-border);
+  background: var(--pp-bg-subtle);
+}
+.pp-acct-info {
+  flex: 1;
+  min-width: 0;
+}
+.pp-acct-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--pp-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pp-acct-email {
+  font-size: 11px;
+  color: var(--pp-text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pp-acct-signout {
+  flex: none;
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--pp-text-2);
+  cursor: pointer;
+  transition: background 110ms ease, color 110ms ease;
+}
+.pp-acct-signout:hover:not(:disabled) {
+  background: var(--pp-bg-hover);
+  color: var(--pp-text);
+}
+.pp-acct-signout:disabled {
+  opacity: 0.5;
+  cursor: wait;
+}
+
 /* Sleek iOS/Figma pill toggle switch */
 .pp-toggle-row {
   display: flex;

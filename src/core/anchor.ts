@@ -8,7 +8,13 @@
  *
  * Must stay free of chrome.* APIs (enforced by scripts/check-layers.mjs).
  */
-import type { AnchorBoundingBox, AnchorOverlayContext, AnchorStrategy, ElementAnchor } from '../adapters/types';
+import type {
+  AnchorBoundingBox,
+  AnchorOverlayContext,
+  AnchorStrategy,
+  AnchorViewContext,
+  ElementAnchor,
+} from '../adapters/types';
 
 /* ================================================================== */
 /* Helpers                                                            */
@@ -365,6 +371,138 @@ export function detectOverlayContext(el: Element): AnchorOverlayContext | undefi
   return { kind: isDrawer ? 'drawer' : 'dialog', title };
 }
 
+function getTabLabel(el: Element): string {
+  return collapse((el as HTMLElement).innerText ?? el.textContent ?? el.getAttribute('aria-label') ?? '').slice(0, 40);
+}
+
+function isVisibleTabCandidate(el: Element): boolean {
+  const r = el.getBoundingClientRect();
+  if (r.width === 0 || r.height === 0) return false;
+  const label = getTabLabel(el);
+  return label.length > 0 && label.length <= 40;
+}
+
+function buildTriggerSelector(el: Element, root: Document): string {
+  const tid = getTestId(el);
+  if (tid) {
+    const sel = `[${tid.attr}=${attrValue(tid.value)}]`;
+    if (isUniqueMatch(sel, el, root)) return sel;
+  }
+  if (el.id && isStableId(el.id)) {
+    const sel = `#${cssEscape(el.id)}`;
+    if (isUniqueMatch(sel, el, root)) return sel;
+  }
+  const semantic = buildSemanticSelector(el, root);
+  if (semantic && isUniqueMatch(semantic, el, root)) return semantic;
+  return buildPathSelector(el);
+}
+
+/**
+ * Detect the active SPA tab or nav item in `el.ownerDocument` so Locate can
+ * automatically switch back to this view when the user is on a different tab.
+ */
+export function detectViewContext(el: Element): AnchorViewContext | undefined {
+  const ownerDoc = el.ownerDocument ?? document;
+  const ownerWin = ownerDoc.defaultView ?? window;
+
+  const pickBest = (candidates: Element[]): Element | null => {
+    const valid = candidates.filter((c) => c !== el && !c.contains(el) && !el.contains(c) && isVisibleTabCandidate(c));
+    if (valid.length === 0) return null;
+    if (valid.length === 1) return valid[0];
+    // Prefer a tab whose aria-controls panel contains `el`, else the one sharing the deepest common ancestor with `el`
+    for (const c of valid) {
+      const controls = c.getAttribute('aria-controls');
+      if (controls) {
+        const panel = ownerDoc.getElementById(controls);
+        if (panel && panel.contains(el)) return c;
+      }
+    }
+    let best = valid[0];
+    let bestDepth = -1;
+    for (const c of valid) {
+      let anc: Element | null = c.parentElement;
+      let depth = 0;
+      while (anc && !anc.contains(el)) {
+        anc = anc.parentElement;
+        depth++;
+      }
+      if (anc) {
+        // Smaller steps up to common ancestor = closer to `el`
+        const score = 100 - depth;
+        if (score > bestDepth) {
+          bestDepth = score;
+          best = c;
+        }
+      }
+    }
+    return best;
+  };
+
+  // 1. Standard ARIA tabs
+  let active = pickBest(Array.from(ownerDoc.querySelectorAll('[role="tab"][aria-selected="true"]')));
+
+  // 2. ARIA current / Radix / Headless UI active tabs
+  if (!active) {
+    active = pickBest(
+      Array.from(
+        ownerDoc.querySelectorAll(
+          '[role="tablist"] [data-state="active"], [role="tab"][data-active="true"], [aria-current="page"], [aria-current="true"]',
+        ),
+      ),
+    );
+  }
+
+  // 3. Heuristic for custom React/Tailwind horizontal underline tab bars (e.g. Discover | Manage)
+  if (!active) {
+    const underlineTabs: Element[] = [];
+    const containers = ownerDoc.querySelectorAll('div, nav, ul');
+    for (const container of Array.from(containers)) {
+      if (container.children.length < 2 || container.children.length > 8) continue;
+      const kids = Array.from(container.children).filter(
+        (k) => (k.tagName === 'BUTTON' || k.tagName === 'A') && isVisibleTabCandidate(k),
+      );
+      if (kids.length !== container.children.length || kids.length < 2) continue;
+      // Check horizontal alignment (same row)
+      const firstTop = kids[0].getBoundingClientRect().top;
+      if (!kids.every((k) => Math.abs(k.getBoundingClientRect().top - firstTop) <= 8)) continue;
+      const underlined = kids.filter((k) => {
+        const cs = ownerWin.getComputedStyle(k);
+        const bw = parseFloat(cs.borderBottomWidth) || 0;
+        const bc = cs.borderBottomColor;
+        return bw >= 1.5 && bc !== 'rgba(0, 0, 0, 0)' && bc !== 'transparent';
+      });
+      if (underlined.length === 1) {
+        underlineTabs.push(underlined[0]);
+      }
+    }
+    active = pickBest(underlineTabs);
+  }
+
+  if (!active) return undefined;
+  const label = getTabLabel(active);
+  if (!label) return undefined;
+  return {
+    label,
+    selector: buildTriggerSelector(active, ownerDoc),
+  };
+}
+
+/** Find a clickable tab/nav trigger matching `view` in `doc` (selector first, then label match). */
+export function findViewTrigger(view: AnchorViewContext, doc: Document = document): HTMLElement | null {
+  const bySel = safeQuery(view.selector, doc) as HTMLElement | null;
+  if (bySel && isVisibleTabCandidate(bySel)) {
+    const lbl = getTabLabel(bySel).toLowerCase();
+    if (!lbl || lbl === view.label.toLowerCase()) return bySel;
+  }
+  const target = view.label.toLowerCase();
+  const candidates = Array.from(doc.querySelectorAll('[role="tab"], button, a'));
+  for (const c of candidates) {
+    if (!isVisibleTabCandidate(c)) continue;
+    if (getTabLabel(c).toLowerCase() === target) return c as HTMLElement;
+  }
+  return null;
+}
+
 /* ================================================================== */
 /* Anchor generation                                                  */
 /* ================================================================== */
@@ -431,6 +569,7 @@ export function generateAnchor(el: Element, root?: ParentNode): ElementAnchor {
     textSnippet: getTextSnippet(el),
     attributes: collectAttributes(el),
     overlayContext: detectOverlayContext(el),
+    viewContext: detectViewContext(el),
     ...(framePath ? { framePath } : {}),
     boundingBox: captureBoundingBox(el),
   };

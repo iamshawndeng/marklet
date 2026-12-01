@@ -32,6 +32,9 @@ function formatThread(t: CommentThread, screenshotPath?: string): string {
   if (anchor.framePath && anchor.framePath.length > 0) {
     lines.push(`- **Frame**: \`${anchor.framePath.join(' → ')}\``);
   }
+  if (anchor.viewContext) {
+    lines.push(`- **View / Tab**: "${anchor.viewContext.label}"`);
+  }
   lines.push(`- **Selector** (\`${anchor.strategy}\`): \`${anchor.selector}\``);
   if (anchor.pathSelector && anchor.pathSelector !== anchor.selector) {
     lines.push(`- **DOM Path**: \`${anchor.pathSelector}\``);

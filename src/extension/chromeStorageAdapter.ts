@@ -240,23 +240,46 @@ export function createChromeStorageAdapter(): StorageAdapter {
 /* AuthAdapter                                                        */
 /* ------------------------------------------------------------------ */
 
+const AUTH_SESSION_KEY = `${STORAGE_NS}:msAuth`;
+
+interface StoredAuthSession {
+  provider?: 'microsoft' | 'google';
+  name?: string;
+  email?: string;
+  avatarDataUrl?: string;
+}
+
 export function createChromeAuthAdapter(): AuthAdapter {
   const listeners = new Set<(u: UserProfile) => void>();
 
-  chrome.storage.onChanged.addListener((changes, area) => {
-    if (area !== 'local' || !changes[USER_KEY]?.newValue) return;
-    const u = changes[USER_KEY].newValue as UserProfile;
-    listeners.forEach((fn) => fn({ ...u }));
-  });
-
   const load = async (): Promise<UserProfile> => {
     const existing = await getRaw<UserProfile | null>(USER_KEY, null);
-    if (existing) return existing;
-    const id = createId('u_');
-    const fresh: UserProfile = { id, name: SELF_NOTE_NAME, mode: 'self-note', color: colorFor(id) };
-    await setRaw({ [USER_KEY]: fresh });
-    return fresh;
+    const session = await getRaw<StoredAuthSession | null>(AUTH_SESSION_KEY, null);
+    let base: UserProfile;
+    if (existing) {
+      base = { ...existing };
+    } else {
+      const id = createId('u_');
+      base = { id, name: SELF_NOTE_NAME, mode: 'self-note', color: colorFor(id) };
+      await setRaw({ [USER_KEY]: base });
+    }
+    if (session?.email) {
+      return {
+        ...base,
+        email: session.email,
+        provider: session.provider ?? 'microsoft',
+        ...(session.avatarDataUrl ? { avatarUrl: session.avatarDataUrl } : {}),
+      };
+    }
+    return base;
   };
+
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'local' || (!changes[USER_KEY] && !changes[AUTH_SESSION_KEY])) return;
+    load()
+      .then((u) => listeners.forEach((fn) => fn({ ...u })))
+      .catch(() => {});
+  });
 
   return {
     async getCurrentUser() {
@@ -264,17 +287,44 @@ export function createChromeAuthAdapter(): AuthAdapter {
     },
     async useSelfNote() {
       const cur = await load();
-      const next: UserProfile = { ...cur, name: SELF_NOTE_NAME, mode: 'self-note' };
+      const next: UserProfile = { id: cur.id, name: SELF_NOTE_NAME, mode: 'self-note', color: cur.color };
       await setRaw({ [USER_KEY]: next });
-      return { ...next };
+      return { ...(await load()) };
     },
     async setNickname(name: string) {
       const trimmed = name.trim().slice(0, 40);
       if (!trimmed) return this.useSelfNote();
       const cur = await load();
-      const next: UserProfile = { ...cur, name: trimmed, mode: 'named', color: colorFor(trimmed) };
+      const next: UserProfile = { id: cur.id, name: trimmed, mode: 'named', color: colorFor(trimmed) };
       await setRaw({ [USER_KEY]: next });
-      return { ...next };
+      return { ...(await load()) };
+    },
+    async signIn(provider) {
+      const type = provider === 'google' ? 'MARKLET_GOOGLE_SIGN_IN' : 'MARKLET_MS_SIGN_IN';
+      try {
+        const res = (await chrome.runtime.sendMessage({ type })) as
+          | { ok: true }
+          | { ok: false; error?: string }
+          | undefined;
+        if (res?.ok) {
+          const user = await load();
+          return { ok: true, user };
+        }
+        return {
+          ok: false,
+          error: (res && 'error' in res && res.error) || `${provider === 'google' ? 'Google' : 'Microsoft'} sign-in failed.`,
+        };
+      } catch {
+        return { ok: false, error: 'Unable to start sign-in.' };
+      }
+    },
+    async signOut() {
+      try {
+        await chrome.runtime.sendMessage({ type: 'MARKLET_MS_SIGN_OUT' });
+      } catch {
+        /* ignore */
+      }
+      return { ...(await load()) };
     },
     onChange(listener) {
       listeners.add(listener);
